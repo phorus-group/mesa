@@ -10,6 +10,7 @@ Fork of Mesa for KosmicKrisp, Vulkan on Metal, in the engine of
 ## Table of contents
 
 - [What this fork is](#what-this-fork-is)
+- [What the fork changes](#what-the-fork-changes)
 - [Branches](#branches)
 - [Building](#building)
 - [Sending a change upstream](#sending-a-change-upstream)
@@ -26,6 +27,28 @@ folder apart from `copilot-instructions.md` and `workflows/macos.yml`, which are
 
 The core of Mesa is under the MIT licence, and each file keeps its own licence, as
 `docs/license.rst` says. Mesa's `AGENTS.md` and `CLAUDE.md` at the root stay as Mesa wrote them.
+
+## What the fork changes
+
+Everything outside this list is upstream Mesa. The changes are KosmicKrisp commits copied from
+Mach9's branch `macos-patched` of `athei/mesa`, with their authors, in `git log upstream..main`.
+They add the Vulkan features that vkd3d-proton needs to run Direct3D 12 on KosmicKrisp and that
+upstream KosmicKrisp does not have yet:
+
+- 64-bit atomics
+- sparse resources
+- min and max sampler reduction, emulated before Apple GPU family 10
+- `VK_EXT_transform_feedback`
+- `VK_EXT_device_generated_commands`, with geometry shaders
+- `VK_KHR_compute_shader_derivatives`
+- pipeline statistics queries
+- denormal preserve and flush-to-zero modes for 32-bit floats
+- single-texel alignment for texel buffer views
+- timestamp queries that share counter heaps and resolve in fewer calls, and barriers and query
+  writes ordered after the work they belong to
+
+[conventions/03-kosmickrisp-features.md](conventions/03-kosmickrisp-features.md) has the state and
+the check of each feature.
 
 ## Branches
 
