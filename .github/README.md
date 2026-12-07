@@ -1,0 +1,67 @@
+# mesa
+
+[![GitHub license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat)](../docs/license.rst)
+
+Fork of Mesa for KosmicKrisp, Vulkan on Metal, in the engine of
+[tannin](https://github.com/tannin-app/tannin).
+
+---
+
+## Table of contents
+
+- [What this fork is](#what-this-fork-is)
+- [Branches](#branches)
+- [Building](#building)
+- [Sending a change upstream](#sending-a-change-upstream)
+- [Building and contributing](#building-and-contributing)
+
+---
+
+## What this fork is
+
+Mesa from https://gitlab.freedesktop.org/mesa/mesa with its whole history, the KosmicKrisp commits
+of Mach9's branch `macos-patched` of https://github.com/athei/mesa with their authors, and phorus
+group's own commits. The root of the repository is Mesa's tree. phorus group's files are this
+folder apart from `copilot-instructions.md` and `workflows/macos.yml`, which are Mesa's.
+
+The core of Mesa is under the MIT licence, and each file keeps its own licence, as
+`docs/license.rst` says. Mesa's `AGENTS.md` and `CLAUDE.md` at the root stay as Mesa wrote them.
+
+## Branches
+
+| Branch | What it has |
+|---|---|
+| `upstream` | Mesa's `main` |
+| `main` | `upstream`, the copied KosmicKrisp commits and phorus group's commits. The default branch. |
+| `merge/<upstream tag>` | One merge of Mesa into `main`, merged by pull request |
+
+## Building
+
+KosmicKrisp alone, from Mesa's `docs/drivers/kosmickrisp.rst`, with full Xcode and the Metal
+toolchain:
+
+```bash
+brew install meson ninja cmake pkg-config llvm libclc spirv-llvm-translator spirv-tools
+pip3 install mako packaging pyyaml
+meson setup build --native-file .github/native.txt --buildtype=release -Dplatforms=macos \
+  -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dopengl=false -Dzstd=disabled \
+  -Dbuild-tests=true --prefer-static
+meson compile -C build
+meson test -C build
+```
+
+## Sending a change upstream
+
+Mesa's `AGENTS.md` asks that no merge request or comment is posted to Mesa's GitLab by an agent. A
+person sends each KosmicKrisp change to Mesa as a merge request, tested against the Vulkan
+conformance suite as `docs/drivers/kosmickrisp.rst` asks, and the change stays in `main` whatever
+the reply.
+
+## Building and contributing
+
+See [Contributing guidelines](CONTRIBUTING.md).
+
+## Authors and acknowledgment
+
+Mesa is written by the authors in its history. KosmicKrisp is written by LunarG and its
+contributors. The fork is maintained by the [Phorus Group](https://phorus.group) team.
