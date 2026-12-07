@@ -2,8 +2,8 @@
 
 [![GitHub license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat)](../docs/license.rst)
 
-Fork of Mesa for KosmicKrisp, Vulkan on Metal, in the engine of
-[tannin](https://github.com/tannin-app/tannin).
+Fork of Mesa for KosmicKrisp, Vulkan on Metal, which the engine of
+[tannin](https://github.com/tannin-app/tannin) will use for Direct3D 12.
 
 ---
 
