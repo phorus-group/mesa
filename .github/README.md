@@ -3,7 +3,7 @@
 [![GitHub license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat)](../docs/license.rst)
 
 Fork of Mesa for KosmicKrisp, Vulkan on Metal, which the engine of
-[tannin](https://github.com/tannin-app/tannin) will use for Direct3D 12.
+[Tannin](https://github.com/tannin-app/tannin) will use for Direct3D 12.
 
 ---
 
@@ -21,8 +21,8 @@ Fork of Mesa for KosmicKrisp, Vulkan on Metal, which the engine of
 ## What this fork is
 
 Mesa from https://gitlab.freedesktop.org/mesa/mesa with its whole history, the KosmicKrisp commits
-of Mach9's branch `macos-patched` of https://github.com/athei/mesa with their authors, and phorus
-group's own commits. The root of the repository is Mesa's tree. phorus group's files are this
+of Mach9's branch `macos-patched` of https://github.com/athei/mesa with their authors, and Phorus
+Group's own commits. The root of the repository is Mesa's tree. Phorus Group's files are this
 folder apart from `copilot-instructions.md` and `workflows/macos.yml`, which are Mesa's.
 
 The core of Mesa is under the MIT licence, and each file keeps its own licence, as
@@ -55,7 +55,7 @@ the check of each feature.
 | Branch | What it has |
 |---|---|
 | `upstream` | Mesa's `main` |
-| `main` | `upstream`, the copied KosmicKrisp commits and phorus group's commits. The default branch. |
+| `main` | `upstream`, the copied KosmicKrisp commits and Phorus Group's commits. The default branch. |
 | `merge/<upstream tag>` | One merge of Mesa into `main`, merged by pull request |
 
 ## Building

@@ -9,8 +9,8 @@ Submit issues [here](https://github.com/tannin-app/mesa/issues). A bug that also
 upstream Mesa belongs in [Mesa's issues](https://gitlab.freedesktop.org/mesa/mesa/-/issues).
 
 * Search for existing issues to avoid reporting duplicates.
-* Test it against the most recent tannin engine. It might have been already fixed.
-* Include the log tannin saves, with the engine version it names.
+* Test it against the most recent Tannin engine. It might have been already fixed.
+* Include the log Tannin saves, with the engine version it names.
 
 ## Submitting PRs
 
@@ -22,7 +22,7 @@ Submit PRs [here](https://github.com/tannin-app/mesa/pulls).
 * A KosmicKrisp feature comes with its row in
   [conventions/03-kosmickrisp-features.md](conventions/03-kosmickrisp-features.md) and the result
   of its check.
-* A fix that is not glue for the tannin product is also sent to Mesa as a merge request by a
+* A fix that is not glue for the Tannin product is also sent to Mesa as a merge request by a
   person, and stays in `main` whatever the reply.
 * Follow the conventions in [conventions/](conventions/), read in full as [AGENTS.md](AGENTS.md)
   says.

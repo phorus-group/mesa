@@ -5,7 +5,7 @@
 - `upstream` follows Mesa's `main` and has no other commits.
 - `main` is the default branch. Upstream files change on `main` only through merges, through copied
   KosmicKrisp commits and through commits that a person would also send to Mesa.
-- phorus group's own files are `.github/` apart from `.github/copilot-instructions.md` and
+- Phorus Group's own files are `.github/` apart from `.github/copilot-instructions.md` and
   `.github/workflows/macos.yml`, which are Mesa's.
 - A merge of Mesa is one pull request from `merge/<upstream tag>` to `main`, made with
   `git merge <upstream tag>`. Its commit message lists each conflict and how it was fixed.

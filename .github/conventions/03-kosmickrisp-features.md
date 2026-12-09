@@ -1,7 +1,7 @@
 # KosmicKrisp features
 
 The Vulkan features vkd3d-proton needs for Direct3D 12 that upstream KosmicKrisp lacks, in the
-order of the plan of the tannin engine. A feature is done when its check passes on the reference
+order of the plan of the Tannin engine. A feature is done when its check passes on the reference
 Mac, an M2 Pro, and on an M3 or later.
 
 ## Rules
