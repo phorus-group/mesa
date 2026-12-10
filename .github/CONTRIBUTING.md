@@ -5,7 +5,7 @@ fixes/changes/improvements via pull requests.
 
 ## Submitting issues
 
-Submit issues [here](https://github.com/tannin-app/mesa/issues). A bug that also happens with
+Submit issues [here](https://github.com/phorus-group/mesa/issues). A bug that also happens with
 upstream Mesa belongs in [Mesa's issues](https://gitlab.freedesktop.org/mesa/mesa/-/issues).
 
 * Search for existing issues to avoid reporting duplicates.
@@ -14,7 +14,7 @@ upstream Mesa belongs in [Mesa's issues](https://gitlab.freedesktop.org/mesa/mes
 
 ## Submitting PRs
 
-Submit PRs [here](https://github.com/tannin-app/mesa/pulls).
+Submit PRs [here](https://github.com/phorus-group/mesa/pulls).
 
 * All development is performed in the `main` branch. Base PRs against `main`.
 * A merge of Mesa is one PR from `merge/<upstream tag>` to `main`. Its commit message lists each
