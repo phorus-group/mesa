@@ -13,3 +13,5 @@
 - Commits copied from another repository keep their author, author date and message. The commits
   of Mach9's `macos-patched` branch are MIT, the licence of KosmicKrisp.
 - Mesa's `AGENTS.md` keeps agents out of some folders. No change is made there.
+- A release is made with "Draft Release" from `main` and published by a person. Its name is the
+  upstream version of the source followed by the CalVer, and "Release Build" uploads its files.

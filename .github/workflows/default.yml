@@ -9,6 +9,8 @@ on:
       - "**.md"
       - "docs/**"
       - ".github/workflows/**"
+      - ".github/scripts/**"
+      - ".github/actionlint.yaml"
       - ".github/CODEOWNERS"
     types: [opened, edited, synchronize]
   push:
@@ -18,6 +20,8 @@ on:
       - "**.md"
       - "docs/**"
       - ".github/workflows/**"
+      - ".github/scripts/**"
+      - ".github/actionlint.yaml"
       - ".github/CODEOWNERS"
 
 jobs:
