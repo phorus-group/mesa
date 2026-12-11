@@ -81,9 +81,9 @@ A release is named by the Mesa version in `VERSION` and the CalVer of the day, s
 and publishing it runs "Release Build". That workflow builds KosmicKrisp for arm64 with
 `scripts/build-macos.sh` and uploads `mesa-<tag>-arm64.tar.xz` and `SHA256SUMS`. The file has the
 driver, the Homebrew libraries it links and its driver file in `stage`, the licence files in `src`
-and the commit it was built from in `release.json`. Run by hand with a tag, and with a branch in
-`ref` for a draft whose tag does not exist yet, "Release Build" builds the file only when the release
-does not have it.
+and the commit it was built from in `release.json`. Run by hand with a tag, "Release Build" builds a
+draft from the commit the draft targets and a published release from its tag, and builds the file
+only when the release does not have it.
 
 ## Sending a change upstream
 
