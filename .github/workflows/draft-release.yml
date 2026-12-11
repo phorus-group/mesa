@@ -1,0 +1,36 @@
+name: "Draft Release"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  upstream-version:
+    name: Upstream Mesa version
+    runs-on: ubuntu-latest
+    outputs:
+      prefix: ${{ steps.version.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the Mesa version
+        id: version
+        run: |
+          version="$(cat VERSION)"
+          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-(devel|rc[0-9]+))?$' <<< "$version"; then
+            echo "::error::VERSION gives '$version', which is not a Mesa version"
+            exit 1
+          fi
+          echo "prefix=$version-" >> "$GITHUB_OUTPUT"
+
+  draft-release:
+    needs: [upstream-version]
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: phorus-group/workflows/.github/workflows/draft-release.yml@main
+    with:
+      versioning: calver
+      version-prefix: ${{ needs.upstream-version.outputs.prefix }}
+      slack-releases-channel: "C0AM8AEGJG7"
+    secrets:
+      slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
