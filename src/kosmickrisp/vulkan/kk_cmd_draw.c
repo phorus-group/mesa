@@ -1565,6 +1565,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       desc->root_dirty = true;
    }
 
+   if (IS_DIRTY(RS_POLYGON_MODE))
+      mtl_set_triangle_fill_mode(
+         enc, vk_polygon_mode_to_mtl_triangle_fill_mode(dyn->rs.polygon_mode));
+
    if (IS_DIRTY(RS_FRONT_FACE) || IS_DIRTY(TS_DOMAIN_ORIGIN) ||
        IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL)) {
       bool front_face_ccw = dyn->rs.front_face != VK_FRONT_FACE_CLOCKWISE;
