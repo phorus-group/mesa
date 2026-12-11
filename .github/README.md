@@ -13,6 +13,7 @@ Direct3D 12.
 - [What the fork changes](#what-the-fork-changes)
 - [Branches](#branches)
 - [Building](#building)
+- [Releases](#releases)
 - [Sending a change upstream](#sending-a-change-upstream)
 - [Building and contributing](#building-and-contributing)
 
@@ -72,6 +73,17 @@ meson setup build --native-file .github/native.txt --buildtype=release -Dplatfor
 meson compile -C build
 meson test -C build
 ```
+
+## Releases
+
+A release is named by the Mesa version in `VERSION` and the CalVer of the day, such as
+`27.0.0-devel-2026.12.1-<short sha>`. "Draft Release" in the Actions tab makes the draft on `main`,
+and publishing it runs "Release Build". That workflow builds KosmicKrisp for arm64 with
+`scripts/build-macos.sh` and uploads `mesa-<tag>-arm64.tar.xz` and `SHA256SUMS`. The file has the
+driver, the Homebrew libraries it links and its driver file in `stage`, the licence files in `src`
+and the commit it was built from in `release.json`. Run by hand with a tag, and with a branch in
+`ref` for a draft whose tag does not exist yet, "Release Build" builds the file only when the release
+does not have it.
 
 ## Sending a change upstream
 
