@@ -240,6 +240,13 @@ vk_front_face_to_mtl_winding(enum VkFrontFace face)
    }
 }
 
+enum mtl_triangle_fill_mode
+vk_polygon_mode_to_mtl_triangle_fill_mode(enum VkPolygonMode mode)
+{
+   return mode == VK_POLYGON_MODE_FILL ? MTL_TRIANGLE_FILL_MODE_FILL
+                                       : MTL_TRIANGLE_FILL_MODE_LINES;
+}
+
 enum mtl_cull_mode
 vk_front_face_to_mtl_cull_mode(enum VkCullModeFlagBits mode)
 {
