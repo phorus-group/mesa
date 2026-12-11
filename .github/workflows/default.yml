@@ -5,32 +5,153 @@ on:
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/workflows/**"
+      - ".github/CODEOWNERS"
     types: [opened, edited, synchronize]
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/workflows/**"
+      - ".github/CODEOWNERS"
 
 jobs:
-  default-workflow:
-    uses: ./.github/workflows/mac.c.meson.yml
-    with:
-      runs-on: macos-26
-      setup-script: .github/setup-python.sh
-      brew-packages: pkg-config llvm libclc spirv-llvm-translator spirv-tools
-      native-file: .github/native.txt
-      meson-options: -Dplatforms=macos -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dopengl=false -Dzstd=disabled -Dbuild-tests=true --prefer-static
-      disable-publish: true
-      slack-failure-channel: "C0AMP6VM0EB"
-    secrets:
-      slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
+  notify-start:
+    name: default-workflow / Notify pipeline started
+    runs-on: ubuntu-latest
+    outputs:
+      notifications-thread-ts: ${{ steps.slack.outputs.notifications-thread-ts }}
+    steps:
+      - uses: phorus-group/slack-pipeline-notify-action@main
+        id: slack
+        with:
+          slack-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          notifications-channel: "C0AMP6VM0EB"
+          status: running
+          releases-channel: ""
+          release: ${{ github.event_name == 'release' }}
+          release-url: ${{ github.event.release.html_url }}
+
+  build:
+    name: default-workflow / build
+    runs-on: macos-26
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Run the setup script
+        working-directory: "."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SETUP_SCRIPT: .github/setup-python.sh
+        run: '"./$SETUP_SCRIPT"'
+
+      - name: Build
+        uses: phorus-group/meson-build-action@main
+        with:
+          working-directory: "."
+          brew-packages: pkg-config llvm libclc spirv-llvm-translator spirv-tools
+          cross-files: ""
+          native-file: .github/native.txt
+          meson-options: -Dplatforms=macos -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dopengl=false -Dzstd=disabled -Dbuild-tests=true --prefer-static
+          llvm-pin: ""
+          llvm-arch: x86_64
+          llvm-option: ""
+          artifact-name: meson-build
+
+  unit-test:
+    name: default-workflow / Unit tests
+    needs: [build]
+    runs-on: macos-26
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Run the setup script
+        working-directory: "."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SETUP_SCRIPT: .github/setup-python.sh
+        run: '"./$SETUP_SCRIPT"'
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: meson-build
+
+      - name: Unpack build
+        env:
+          BUILD_DIR: ./build
+        run: mkdir -p "$BUILD_DIR" && tar -xf meson-build.tar -C "$BUILD_DIR"
+
+      - name: Install Meson
+        env:
+          PACKAGES: meson ninja pkg-config llvm libclc spirv-llvm-translator spirv-tools
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          brew install "${packages[@]}"
+
+      - name: Run meson test
+        working-directory: "."
+        run: |
+          status=0
+          meson test -C build/native --no-rebuild --print-errorlogs || status=$?
+          {
+            echo "## Unit tests"
+            echo "| Result | Log |"
+            echo "| --- | --- |"
+            echo "| $([ "$status" -eq 0 ] && echo passed || echo failed) | build/native/meson-logs/testlog.txt |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  enforce-all-checks:
+    name: default-workflow / Enforce all checks
+    needs: [build, unit-test]
+    if: ${{ !failure() && !cancelled() && github.ref_name != github.event.repository.default_branch && github.event_name != 'release' }}
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+    steps:
+      - name: Enforce all checks
+        uses: poseidon/wait-for-status-checks@main
+        with:
+          token: ${{ github.token }}
+          ignore_pattern: ".*Enforce all checks"
+
+  notify-end:
+    name: default-workflow / Notify pipeline finished
+    needs: [build, unit-test, enforce-all-checks]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    outputs:
+      notifications-thread-ts: ${{ steps.slack.outputs.notifications-thread-ts }}
+    steps:
+      - uses: phorus-group/slack-pipeline-notify-action@main
+        id: slack
+        with:
+          slack-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          notifications-channel: "C0AMP6VM0EB"
+          status: ${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}
+          releases-channel: ""
+          release: ${{ github.event_name == 'release' }}
+          release-url: ${{ github.event.release.html_url }}
 
   ci-assistant:
-    needs: [default-workflow]
+    needs: [notify-start, build, unit-test, enforce-all-checks, notify-end]
     if: ${{ failure() }}
     uses: phorus-group/workflows/.github/workflows/ci-assistant.yml@main
     with:
       slack-failure-channel: "C0AMP6VM0EB"
-      slack-thread-ts: ${{ needs.default-workflow.outputs.slack-failure-thread-ts }}
+      slack-thread-ts: ${{ needs.notify-end.outputs.notifications-thread-ts || needs.notify-start.outputs.notifications-thread-ts }}
       admin-users: ${{ vars.CI_ASSISTANT_ADMIN_USERS }}
       banned-users: ${{ vars.CI_ASSISTANT_BANNED_USERS }}
       github-app-id: "3210197"
