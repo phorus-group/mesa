@@ -1923,9 +1923,9 @@ choose_pdev(struct zink_screen *screen, int64_t dev_major, int64_t dev_minor, ui
          return;
 
    } else {
-      VkPhysicalDevice pdev;
-      unsigned pdev_count = 1;
-      VkResult result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, &pdev);
+      VkPhysicalDevice pdevs[8], pdev;
+      unsigned pdev_count = ARRAY_SIZE(pdevs);
+      VkResult result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, pdevs);
       if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
          if (!screen->driver_name_is_inferred)
             mesa_loge("ZINK: vkEnumeratePhysicalDevices failed (%s)", vk_Result_to_str(result));
@@ -1933,6 +1933,18 @@ choose_pdev(struct zink_screen *screen, int64_t dev_major, int64_t dev_minor, ui
       }
       if (!pdev_count)
          return;
+      pdev = pdevs[0];
+#ifdef __APPLE__
+      for (unsigned i = 0; i < pdev_count; i++) {
+         VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+         VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+         VKSCR(GetPhysicalDeviceProperties2)(pdevs[i], &props);
+         if (driver.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP) {
+            pdev = pdevs[i];
+            break;
+         }
+      }
+#endif
       screen->pdev = pdev;
    }
    VKSCR(GetPhysicalDeviceProperties)(screen->pdev, &screen->info.props);
