@@ -16,7 +16,9 @@ cp "$MESA_SRC/docs/license.rst" "$out/src/"
 for lib in "$stage"/lib/*.dylib; do
   name="$(basename "$lib" .dylib)"
   name="${name#lib}"
-  [ "$name" = vulkan_kosmickrisp ] && continue
+  case "$name" in
+    vulkan_kosmickrisp | EGL | EGL.* | gallium-*) continue ;;
+  esac
   keg="$(compgen -G "$(brew --prefix)/opt/*/lib/lib$name.dylib" | head -1 || true)"
   if [ -z "$keg" ]; then
     echo "error: no Homebrew formula has lib$name.dylib" >&2

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds KosmicKrisp, libEGL and the gallium library with Zink from $MESA_SRC into $DESTDIR, in the two stages of Mach9's bin/build-mesa.sh
 set -euo pipefail
-MESA_SRC="${MESA_SRC:?}"; BUILD_DIR="${BUILD_DIR:?}"; DESTDIR="${DESTDIR:?}"; floor="${MACOSX_DEPLOYMENT_TARGET:-27.0}"
+MESA_SRC="${MESA_SRC:-$(cd "$(dirname "$0")/../.." && pwd)}"; BUILD_DIR="${BUILD_DIR:-$PWD/build/mesa-arm64}"; DESTDIR="${DESTDIR:?DESTDIR is the install tree}"; floor="${MACOSX_DEPLOYMENT_TARGET:-27.0}"
 brew_prefix="$(brew --prefix)"; NINJA="$(command -v ninja)"; export NINJA
 jobs="${JOBS:-$(sysctl -n hw.ncpu)}"
 mkdir -p "$BUILD_DIR"
@@ -53,7 +53,7 @@ objc_link_args = [$min, '-framework', 'CoreGraphics']
 N
 driver="$BUILD_DIR/driver"
 (
-  export PKG_CONFIG_LIBDIR= MACOSX_DEPLOYMENT_TARGET="$floor"
+  export PKG_CONFIG_LIBDIR='' MACOSX_DEPLOYMENT_TARGET="$floor"
   export PATH="$BUILD_DIR/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   [ -f "$driver/build.ninja" ] || "${meson[@]}" setup "$driver" "$MESA_SRC" --native-file "$BUILD_DIR/driver.ini" --prefix / --buildtype=release \
     -Dplatforms=macos -Dvulkan-drivers=kosmickrisp -Dgallium-drivers=zink \
