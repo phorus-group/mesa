@@ -12,6 +12,7 @@
 #include "kk_private.h"
 
 #include "kosmickrisp/bridge/mtl_format.h"
+#include "kosmickrisp/bridge/mtl_types.h"
 
 #include "poly/nir/poly_nir.h"
 
@@ -71,6 +72,7 @@ struct kk_shader_info {
          /* Data needed to start render pass and bind pipeline. */
          uint32_t attribs_read;
          uint32_t sample_count;
+         bool provoking_ids;
 
          /* Data needed for serialization. */
          enum mtl_primitive_topology_class topology;
@@ -89,12 +91,21 @@ struct kk_shader_info {
          } stencil_front, stencil_back;
          uint8_t color_attachment_count;
          bool has_ms;
+         /* Metal does alpha to coverage, alpha to one and the blending of
+          * color attachment 0, see kk_pipeline_alpha_to_coverage() */
+         bool alpha_to_coverage;
+         bool alpha_to_one;
+         struct mtl_color_attachment_blend rt0_blend;
+         /* Reads struct kk_raster_data */
+         bool raster_data;
          bool has_ds;
          bool has_depth_write;
          bool has_stencil_test;
 
          struct poly_gs_info gs;
-         bool xfb_passthrough;
+         /* The GS is the driver's: the transform feedback passthrough or the
+          * polygon mode point GS */
+         bool internal_gs;
       } vs;
 
       struct {
@@ -135,6 +146,8 @@ struct kk_pipeline_handles {
          mtl_compute_pipeline_state *gs_pre;
          mtl_depth_stencil_state *ds_handle;
          uint32_t pre_render_count;
+         /* render supports indirect command buffers */
+         bool render_icb;
       } gfx;
       mtl_compute_pipeline_state *cs;
    };
@@ -202,6 +215,8 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
 /* Indicates that the sampler should be overridden to clamp to 0 instead of 1 */
 #define KK_TEXTURE_FLAG_CLAMP_TO_0 (1 << 0)
 #define KK_TEXTURE_FLAG_MINMAX_DONE (1 << 1)
+/* Samples the 2D array view of a cube view's faces */
+#define KK_TEXTURE_FLAG_CUBE_AS_ARRAY (1 << 2)
 
 #define KK_SAMPLER_MINMAX_MODE_MASK  0x3
 #define KK_SAMPLER_MINMAX_MIN        0x1
@@ -210,8 +225,21 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
 #define KK_SAMPLER_MINMAX_MAG_LINEAR 0x8
 #define KK_SAMPLER_MINMAX_MIP_LINEAR 0x10
 #define KK_SAMPLER_MINMAX_UNNORMALIZED 0x20
+#define KK_SAMPLER_COMPARE_OP_SHIFT 6
+#define KK_SAMPLER_COMPARE_OP_MASK  0x7
+#define KK_SAMPLER_NON_SEAMLESS_CUBE 0x200
+
+#define KK_IMAGE_FLAG_UNORM_DEPTH 0x1
 
 bool kk_nir_lower_custom_border(nir_shader *nir);
+bool kk_nir_lower_non_seamless_cube(nir_shader *nir);
+void kk_nir_lower_line_stipple_output(nir_shader *nir, unsigned start_slot,
+                                      unsigned pos_slot);
+void kk_nir_lower_line_stipple_fs(nir_shader *nir, unsigned start_slot,
+                                  unsigned pos_slot, bool guard_helper_writes);
+struct nir_def *kk_load_raster_data(struct nir_builder *b,
+                                    unsigned num_components, unsigned offset_B,
+                                    struct nir_def *index_B);
 bool kk_nir_lower_compute_derivatives(nir_shader *nir);
 bool kk_nir_lower_compute_lod_queries(nir_shader *nir);
 #define KK_ATOMIC64_BUFFER      0

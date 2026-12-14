@@ -12,6 +12,9 @@ enum kk_debug {
    KK_DEBUG_MSL = 1ull << 1,
    /* Forces robustness for all shaders */
    KK_DEBUG_FORCE_ROBUSTNESS = 1ull << 2,
+   /* Runs every indirect-count draw that can from an indirect command
+    * buffer, whatever its maxDrawCount */
+   KK_DEBUG_FORCE_ICB = 1ull << 3,
 };
 
 extern enum kk_debug kk_mesa_debug_flags;
@@ -19,8 +22,6 @@ extern enum kk_debug kk_mesa_debug_flags;
 #define KK_DEBUG(flag) unlikely(kk_mesa_debug_flags &KK_DEBUG_##flag)
 
 enum kk_experimental {
-   /* Advertise custom border features */
-   KK_EXPERIMENTAL_CUSTOM_BORDER = 1ull << 0,
    /* Advertise image view min LOD feature */
    KK_EXPERIMENTAL_IMAGE_VIEW_MIN_LOD = 1ull << 1,
    /* Using allowGPUOptimizedContents for this format causes

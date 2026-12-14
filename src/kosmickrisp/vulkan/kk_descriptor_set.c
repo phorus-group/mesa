@@ -17,9 +17,11 @@
 #include "kk_image_view.h"
 #include "kk_physical_device.h"
 #include "kk_sampler.h"
+#include "kk_shader.h"
 
 #include "util/format/u_format.h"
 #include "util/half_float.h"
+#include "vk_format.h"
 
 static inline uint32_t
 align_u32(uint32_t v, uint32_t a)
@@ -80,11 +82,17 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
                view->planes[plane].sampled_gpu_resource_id;
             desc[plane].residency_gpu_resource_id =
                view->planes[plane].sampled_residency_gpu_resource_id;
+            desc[plane].cube_array_gpu_resource_id =
+               view->planes[plane].sampled_cube_array_gpu_resource_id;
          }
 
          float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
          desc[plane].image_min_lod_fp16 = _mesa_float_to_half(min_lod);
          desc[plane].image_min_lod_uint16 = min_lod;
+
+         if ((view->vk.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+             vk_format_is_unorm(vk_format_depth_only(view->vk.view_format)))
+            desc[plane].image_flags |= KK_IMAGE_FLAG_UNORM_DEPTH;
       }
    }
 
@@ -105,7 +113,7 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
          uint8_t sampler_plane = MIN2(plane, sampler->plane_count - 1u);
          assert(sampler->planes[sampler_plane].hw->handle);
          desc[plane].sampler_index = sampler->planes[sampler_plane].hw->index;
-         desc[plane].sampler_lod_bias_fp16 = sampler->lod_bias_fp16;
+         desc[plane].sampler_lod_bias = sampler->lod_bias;
          desc[plane].sampler_lod_min_fp16 = sampler->lod_min_fp16;
          desc[plane].sampler_lod_max_fp16 = sampler->lod_max_fp16;
          desc[plane].sampler_minmax_flags = sampler->minmax_flags;
@@ -265,8 +273,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
    if (bufferView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
 
-      assert(view->mtl_texel_buffer_handle);
-      assert(view->texel_buffer_gpu_id);
+      assert(view->rgb32_addr || view->texel_buffer_gpu_id);
 
       desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
       desc.residency_gpu_resource_id = view->texel_buffer_gpu_id;
@@ -274,6 +281,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
          view->offset_el |
          (view->residency_view << KK_TEXEL_BUFFER_VIEW_SHIFT);
       desc.buffer_size_el = view->vk.elements;
+      desc.buffer_rgb32_addr = view->rgb32_addr;
    }
    write_desc(set, binding, elem, &desc, sizeof(desc));
 }

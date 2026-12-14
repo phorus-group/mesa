@@ -27,6 +27,18 @@
 
 struct kk_query_pool;
 
+/* The rasterizer state the shaders that emulate rasterization read
+ * (kk_nir_lower_line_stipple and the polygon mode point geometry shader):
+ * the scale (x, y) and offset (x, y) of each viewport transform, the stipple
+ * factor << 16 | the pattern, the VkCullModeFlags and whether
+ * counter-clockwise triangles face front, after the tessellator's winding */
+struct kk_raster_data {
+   float viewport_xform[KK_MAX_VIEWPORTS * 4];
+   uint32_t stipple;
+   uint32_t cull_mode;
+   uint32_t front_ccw;
+};
+
 struct kk_root_descriptor_table {
    uint64_t addr;
 
@@ -43,6 +55,10 @@ struct kk_root_descriptor_table {
          float viewport_z_range[KK_MAX_VIEWPORTS * 2];
          bool emulate_depth_clamp;
          bool emulate_viewport_z;
+
+         /* struct kk_raster_data, uploaded only for the pipelines that read
+          * it */
+         uint64_t raster_data;
       } draw;
       struct {
          uint32_t base_group[3];
@@ -104,6 +120,7 @@ struct kk_per_draw_data {
 
    uint64_t sink;
    uint64_t fs_invocations;
+   uint64_t provoking_ids;
 };
 
 struct kk_attachment {
@@ -334,6 +351,8 @@ struct kk_cmd_buffer {
     * into (uint32_t), held until it is reset or destroyed, when it can no
     * longer be pending. */
    struct util_dynarray ts_entries;
+   /* The indirect command buffers its draws use (struct kk_icb *) */
+   struct util_dynarray icbs;
    /* Deferred writes due to being mid render encoder */
    struct util_dynarray post_render_writes;
    struct util_dynarray post_render_stats;
@@ -416,6 +435,7 @@ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
 void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
 bool kk_cmd_has_pending_ts_resolves(const struct kk_cmd_buffer *cmd);
 void cs_end(struct kk_cmd_buffer *cmd);
+
 void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
                                         uint64_t addr);
 
@@ -507,7 +527,9 @@ uint64_t kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 void kk_cmd_buffer_flush_push_descriptors(struct kk_cmd_buffer *cmd,
                                           struct kk_descriptor_state *desc);
 
-void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store);
+/* split: the render encoder ends before the end of the pass, so every
+ * attachment is stored and none resolved. */
+void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool split);
 
 bool kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
                                          bool rendering_to_whole_framebuffer,
@@ -516,8 +538,6 @@ bool kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
 enum kk_grid_mode {
    KK_GRID_DIRECT = 0u,
    KK_GRID_INDIRECT,
-   /* Thread counts, then threadgroup size, like poly's grids */
-   KK_GRID_INDIRECT_LOCAL,
 };
 struct kk_grid {
    enum kk_grid_mode mode;
@@ -553,15 +573,6 @@ kk_grid_indirect(uint64_t addr)
 {
    return (struct kk_grid){
       .mode = KK_GRID_INDIRECT,
-      .addr = addr,
-   };
-}
-
-static struct kk_grid
-kk_grid_indirect_local(uint64_t addr)
-{
-   return (struct kk_grid){
-      .mode = KK_GRID_INDIRECT_LOCAL,
       .addr = addr,
    };
 }

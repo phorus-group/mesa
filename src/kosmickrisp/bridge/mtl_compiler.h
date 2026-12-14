@@ -18,12 +18,14 @@ enum mtl_pixel_format;
 /* Compiler */
 mtl_compiler *mtl_new_compiler(mtl_device *device);
 
-/* Library */
+/* Library. preserve_invariance is needed for [[invariant]] outputs to take
+ * effect. */
 mtl_library *
 mtl_new_library(mtl_compiler *compiler, const char *src,
                 enum mtl_language_version msl_version,
                 enum mtl_math_mode math_mode,
-                enum mtl_math_floating_point_functions math_fp_fns);
+                enum mtl_math_floating_point_functions math_fp_fns,
+                bool preserve_invariance);
 mtl_function_descriptor *
 mtl_new_library_function_descriptor(mtl_library *library,
                                     const char *entry_point);
@@ -54,15 +56,30 @@ void mtl_render_pipeline_descriptor_set_color_attachment_format(
 void mtl_render_pipeline_descriptor_set_raster_sample_count(
    mtl_render_pipeline_descriptor *descriptor, uint32_t sample_count);
 
+void mtl_render_pipeline_descriptor_set_alpha_to_coverage(
+   mtl_render_pipeline_descriptor *descriptor, bool enabled);
+
+void mtl_render_pipeline_descriptor_set_alpha_to_one(
+   mtl_render_pipeline_descriptor *descriptor, bool enabled);
+
+void mtl_render_pipeline_descriptor_set_color_attachment_blend(
+   mtl_render_pipeline_descriptor *descriptor, uint8_t index,
+   const struct mtl_color_attachment_blend *blend);
+
 void mtl_render_pipeline_descriptor_set_rasterization_enabled(
    mtl_render_pipeline_descriptor *descriptor, bool enabled);
 
 void mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
    mtl_render_pipeline_descriptor *descriptor, uint32_t count);
 
-/* Render pipeline */
+void mtl_render_pipeline_descriptor_set_support_indirect_command_buffers(
+   mtl_render_pipeline_descriptor *descriptor, bool enabled);
+
+/* Render pipeline. A caller that tries again with another descriptor when
+ * this one fails passes report_failure false. */
 mtl_render_pipeline_state *
 mtl_new_render_pipeline(mtl_compiler *compiler,
-                        mtl_render_pass_descriptor *descriptor);
+                        mtl_render_pass_descriptor *descriptor,
+                        bool report_failure);
 
 #endif /* MTL_COMPILER_H */

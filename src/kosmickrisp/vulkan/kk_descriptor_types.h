@@ -19,7 +19,7 @@ struct kk_sampled_image_descriptor {
     */
    int16_t clamp_0_sampler_index_or_negative;
 
-   uint16_t sampler_lod_bias_fp16;
+   uint16_t pad_lod_bias;
    uint16_t sampler_lod_min_fp16;
    uint16_t sampler_lod_max_fp16;
 
@@ -29,7 +29,12 @@ struct kk_sampled_image_descriptor {
    uint16_t sampler_minmax_flags;
    uint32_t border[4];
    uint64_t residency_gpu_resource_id;
-   uint64_t pad_to_power_2[2];
+   uint16_t image_flags;
+   uint16_t pad16;
+   float sampler_lod_bias;
+   /* The faces of a cube view as a 2D array, see
+    * kk_nir_lower_non_seamless_cube */
+   uint64_t cube_array_gpu_resource_id;
 };
 
 static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
@@ -42,7 +47,7 @@ struct kk_storage_image_descriptor {
    /* For a storage image: 1 if the texture has Metal atomic usage. */
    uint32_t buffer_size_el;
    uint64_t residency_gpu_resource_id;
-   uint64_t pad_to_power_2;
+   uint64_t buffer_rgb32_addr;
 };
 
 static_assert(sizeof(struct kk_storage_image_descriptor) == 32,

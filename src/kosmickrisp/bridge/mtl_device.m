@@ -13,6 +13,9 @@
 #include <Metal/MTL4Counters.h>
 #include <Metal/MTLCaptureManager.h>
 #include <Metal/MTLDevice.h>
+#include <Metal/MTLIndirectCommandBuffer.h>
+
+#include <stdlib.h>
 
 /* Device creation */
 mtl_device *
@@ -36,8 +39,12 @@ mtl_device_create()
 }
 
 /* Device operations */
+/* The trace goes to <directory>/<program name>-<pid>-<index>.gputrace, the
+ * program name without a ".exe", so each capture of a process gets a file of
+ * its own. */
 void
-mtl_start_gpu_capture(mtl_device *mtl_dev_handle, const char *directory)
+mtl_start_gpu_capture(mtl_device *mtl_dev_handle, const char *directory,
+                      uint32_t index)
 {
    @autoreleasepool {
       id<MTLDevice> mtl_dev = (id<MTLDevice>)mtl_dev_handle;
@@ -49,8 +56,16 @@ mtl_start_gpu_capture(mtl_device *mtl_dev_handle, const char *directory)
 
       if (directory && [captureMgr supportsDestination: MTLCaptureDestinationGPUTraceDocument]) {
          NSString *dir = [NSString stringWithUTF8String:directory];
-         NSString *pname = [[NSProcessInfo processInfo] processName];
-         NSString *capture_path = [NSString stringWithFormat:@"%@/%@.gputrace", dir, pname];
+         /* getprogname(), not NSProcessInfo's process name, which keeps
+          * argv[0] of the launch: Wine sets the program name to the
+          * executable's file name as the path it was started by spells it,
+          * so "wine game" and "wine game.exe" give game.exe. */
+         NSString *pname = [NSString stringWithUTF8String:getprogname()];
+         if ([[pname lowercaseString] hasSuffix:@".exe"] && pname.length > 4)
+            pname = [pname substringToIndex:pname.length - 4];
+         NSString *capture_path =
+            [NSString stringWithFormat:@"%@/%@-%d-%u.gputrace", dir, pname,
+                                       [[NSProcessInfo processInfo] processIdentifier], index];
          captureDesc.destination = MTLCaptureDestinationGPUTraceDocument;
          captureDesc.outputURL = [NSURL fileURLWithPath: capture_path];
       }
@@ -402,5 +417,38 @@ mtl_new_command_buffer(mtl_device *device)
    @autoreleasepool {
       id<MTLDevice> dev = (id<MTLDevice>)device;
       return [dev newCommandBuffer];
+   }
+}
+
+mtl_indirect_command_buffer *
+mtl_new_indirect_command_buffer(mtl_device *device, uint32_t max_commands,
+                                uint32_t buffer_count)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLIndirectCommandBufferDescriptor *desc =
+         [[MTLIndirectCommandBufferDescriptor alloc] init];
+      desc.commandTypes =
+         MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+      desc.inheritPipelineState = YES;
+      desc.inheritBuffers = NO;
+      desc.maxVertexBufferBindCount = buffer_count;
+      desc.maxFragmentBufferBindCount = buffer_count;
+
+      id<MTLIndirectCommandBuffer> icb =
+         [dev newIndirectCommandBufferWithDescriptor:desc
+                                     maxCommandCount:max_commands
+                                             options:MTLResourceStorageModePrivate];
+      [desc release];
+      return icb;
+   }
+}
+
+uint64_t
+mtl_indirect_command_buffer_get_resource_id(mtl_indirect_command_buffer *icb)
+{
+   @autoreleasepool {
+      id<MTLIndirectCommandBuffer> handle = (id<MTLIndirectCommandBuffer>)icb;
+      return [handle gpuResourceID]._impl;
    }
 }

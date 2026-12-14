@@ -64,54 +64,22 @@ fs_force_output_type(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
    enum pipe_format format =
       render_target_formats[io.location - FRAG_RESULT_DATA0];
    nir_alu_type type = nir_intrinsic_src_type(intrin);
-   if (util_format_is_float(format) || util_format_is_unorm(format)) {
-      if (type & nir_type_uint) {
-         b->cursor = nir_before_instr(&intrin->instr);
-         nir_def *value =
-            nir_u2fN(b, intrin->src[0].ssa, nir_src_bit_size(intrin->src[0]));
-         nir_src_rewrite(&intrin->src[0], value);
-         type ^= (nir_type_float | nir_type_uint);
-         nir_intrinsic_set_src_type(intrin, type);
-         return true;
-      } else if (type & nir_type_int) {
-         b->cursor = nir_before_instr(&intrin->instr);
-         nir_def *value =
-            nir_u2fN(b, intrin->src[0].ssa, nir_src_bit_size(intrin->src[0]));
-         nir_src_rewrite(&intrin->src[0], value);
-         type ^= (nir_type_float | nir_type_int);
-         nir_intrinsic_set_src_type(intrin, type);
-         return true;
-      }
-   } else if (util_format_is_pure_sint(format)) {
-      if (type & nir_type_uint) {
-         type ^= (nir_type_uint | nir_type_int);
-         nir_intrinsic_set_src_type(intrin, type);
-         return true;
-      } else if (type & nir_type_float) {
-         b->cursor = nir_before_instr(&intrin->instr);
-         nir_def *value =
-            nir_f2uN(b, intrin->src[0].ssa, nir_src_bit_size(intrin->src[0]));
-         nir_src_rewrite(&intrin->src[0], value);
-         type ^= (nir_type_float | nir_type_int);
-         nir_intrinsic_set_src_type(intrin, type);
-         return true;
-      }
-   } else if (util_format_is_pure_uint(format)) {
-      if (type & nir_type_int) {
-         type ^= (nir_type_int | nir_type_uint);
-         nir_intrinsic_set_src_type(intrin, type);
-         return true;
-      } else if (type & nir_type_float) {
-         b->cursor = nir_before_instr(&intrin->instr);
-         nir_def *value =
-            nir_f2uN(b, intrin->src[0].ssa, nir_src_bit_size(intrin->src[0]));
-         nir_src_rewrite(&intrin->src[0], value);
-         type ^= (nir_type_float | nir_type_uint);
-         nir_intrinsic_set_src_type(intrin, type);
-         return true;
-      }
-   }
-   return false;
+   nir_alu_type base;
+   if (util_format_is_float(format) || util_format_is_unorm(format) ||
+       util_format_is_snorm(format))
+      base = nir_type_float;
+   else if (util_format_is_pure_sint(format))
+      base = nir_type_int;
+   else if (util_format_is_pure_uint(format))
+      base = nir_type_uint;
+   else
+      return false;
+
+   if (nir_alu_type_get_base_type(type) == base)
+      return false;
+
+   nir_intrinsic_set_src_type(intrin, base | nir_alu_type_get_type_size(type));
+   return true;
 }
 
 bool
@@ -226,6 +194,7 @@ msl_lower_textures(nir_shader *nir, bool lower_lod_bias)
    nir_lower_tex_options lower_tex_options = {
       .lower_txp = ~0u,
       .lower_sampler_lod_bias = lower_lod_bias,
+      .sampler_lod_bias_32bit = true,
 
       /* We don't use 1D textures because they are really limited in Metal */
       .lower_1d = true,
@@ -557,17 +526,59 @@ gather_fs_input_interpolant_usage(nir_builder *b, nir_intrinsic_instr *intr,
    return at_sample;
 }
 
+struct lower_sample_shading_state {
+   bool uses_interpolant[NUM_TOTAL_VARYING_SLOTS];
+   /* the fragment coordinate at the sample, computed at the top of the shader,
+    * and the load it is computed from */
+   nir_def *frag_coord;
+   nir_def *sample_frag_coord;
+};
+
+/* which components of the fragment coordinate the shader reads */
+static bool
+gather_frag_coord_reads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic == nir_intrinsic_load_frag_coord) {
+      nir_component_mask_t *read = data;
+      *read |= nir_def_components_read(&intr->def);
+   }
+   return false;
+}
+
+/* Metal's [[position]] is the pixel centre also when the fragment shader runs
+ * per sample. x and y move to the sample by its offset from the centre, and z,
+ * when the shader reads it, by its derivatives over that offset, which for a
+ * primitive's planar depth is the depth interpolated at the sample. The
+ * derivatives are taken at the top of the shader, where control flow is
+ * uniform. */
+static nir_def *
+load_sample_frag_coord(nir_builder *b, nir_def *frag_coord, bool reads_z)
+{
+   nir_def *offset =
+      nir_fadd(b, nir_load_sample_pos_from_id(b, 32u, nir_load_sample_id(b)),
+               nir_imm_vec2(b, -0.5f, -0.5f));
+   nir_def *sample_position =
+      nir_fadd(b, frag_coord, nir_pad_vector_imm_int(b, offset, 0u, 4u));
+   if (!reads_z)
+      return sample_position;
+   nir_def *z = nir_channel(b, frag_coord, 2);
+   nir_def *sample_z =
+      nir_ffma(b, nir_ddy(b, z), nir_channel(b, offset, 1),
+               nir_ffma(b, nir_ddx(b, z), nir_channel(b, offset, 0), z));
+   return nir_vector_insert_imm(b, sample_position, sample_z, 2);
+}
+
 static bool
 lower_sample_shading(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   struct lower_sample_shading_state *state = data;
+
    if (intr->intrinsic == nir_intrinsic_load_frag_coord) {
-      b->cursor = nir_after_instr(&intr->instr);
-      nir_def *offset =
-         nir_fadd(b, nir_load_sample_pos_from_id(b, 32u, nir_load_sample_id(b)),
-                  nir_imm_vec2(b, -0.5f, -0.5f));
-      nir_def *sample_position =
-         nir_fadd(b, &intr->def, nir_pad_vector_imm_int(b, offset, 0u, 4u));
-      nir_def_rewrite_uses_after(&intr->def, sample_position);
+      /* without one, no load of the shader is read */
+      if (!state->sample_frag_coord || &intr->def == state->frag_coord)
+         return false;
+      nir_def_rewrite_uses(&intr->def, state->sample_frag_coord);
+      nir_instr_remove(&intr->instr);
       return true;
    }
 
@@ -583,10 +594,9 @@ lower_sample_shading(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
       return false;
 
-   bool *uses_interpolant = (bool *)data;
    struct nir_io_semantics io = nir_intrinsic_io_semantics(intr);
    nir_intrinsic_instr *interpolation = nir_src_as_intrinsic(intr->src[0]);
-   if (!uses_interpolant[io.location] ||
+   if (!state->uses_interpolant[io.location] ||
        interpolation->intrinsic != nir_intrinsic_load_barycentric_sample)
       return false;
 
@@ -604,14 +614,28 @@ msl_nir_lower_sample_shading(nir_shader *nir)
 {
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
 
-   bool uses_interpolant[NUM_TOTAL_VARYING_SLOTS] = {};
+   struct lower_sample_shading_state state = {};
 
    if (nir_shader_intrinsics_pass(nir, gather_fs_input_interpolant_usage,
-                                  nir_metadata_all, uses_interpolant))
+                                  nir_metadata_all, state.uses_interpolant))
       BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID);
 
-   return nir_shader_intrinsics_pass(
-      nir, lower_sample_shading, nir_metadata_control_flow, uses_interpolant);
+   nir_component_mask_t frag_coord_read = 0;
+   nir_shader_intrinsics_pass(nir, gather_frag_coord_reads, nir_metadata_all,
+                              &frag_coord_read);
+   bool progress = false;
+   if (frag_coord_read) {
+      nir_builder b =
+         nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+      state.frag_coord = nir_load_frag_coord(&b);
+      state.sample_frag_coord = load_sample_frag_coord(
+         &b, state.frag_coord, frag_coord_read & BITFIELD_BIT(2));
+      progress = true;
+   }
+
+   return nir_shader_intrinsics_pass(nir, lower_sample_shading,
+                                     nir_metadata_control_flow, &state) ||
+          progress;
 }
 
 static bool
@@ -727,22 +751,44 @@ msl_nir_lower_cull_distance_fs(nir_shader *s, unsigned nr_distances)
 /* Scalarize stores to CLIP_DIST* varyings */
 static bool
 scalarize_clip_cull_distance_filter(const nir_intrinsic_instr *intrin,
-                                    UNUSED const void *_data)
+                                    const void *data)
 {
-   if (intrin->intrinsic != nir_intrinsic_store_output)
+   if (!nir_intrinsic_has_io_semantics(intrin))
       return false;
    nir_io_semantics semantics = nir_intrinsic_io_semantics(intrin);
-   return semantics.location == VARYING_SLOT_CLIP_DIST0 ||
-          semantics.location == VARYING_SLOT_CLIP_DIST1 ||
-          semantics.location == VARYING_SLOT_CULL_DIST0 ||
-          semantics.location == VARYING_SLOT_CULL_DIST1;
+   if (semantics.location == VARYING_SLOT_CLIP_DIST0 ||
+       semantics.location == VARYING_SLOT_CLIP_DIST1 ||
+       semantics.location == VARYING_SLOT_CULL_DIST0 ||
+       semantics.location == VARYING_SLOT_CULL_DIST1)
+      return true;
+
+   if (semantics.location < VARYING_SLOT_VAR0 ||
+       semantics.location > VARYING_SLOT_VAR31)
+      return false;
+
+   const nir_shader *nir = data;
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_store_output:
+      return (nir->info.stage == MESA_SHADER_VERTEX ||
+              nir->info.stage == MESA_SHADER_TESS_EVAL) &&
+             nir->info.next_stage != MESA_SHADER_TESS_CTRL &&
+             nir->info.next_stage != MESA_SHADER_GEOMETRY;
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+      return nir->info.stage == MESA_SHADER_FRAGMENT;
+   default:
+      return false;
+   }
 }
 
 void
 msl_nir_lower_clip_cull_distance(nir_shader *nir, unsigned num_cull_distances)
 {
-   NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out,
-            scalarize_clip_cull_distance_filter, NULL);
+   nir_variable_mode modes = nir_var_shader_out;
+   if (nir->info.stage != MESA_SHADER_VERTEX)
+      modes |= nir_var_shader_in;
+   NIR_PASS(_, nir, nir_lower_io_to_scalar, modes,
+            scalarize_clip_cull_distance_filter, nir);
    NIR_PASS(_, nir, nir_separate_merged_clip_cull_io);
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, msl_nir_lower_cull_distance_fs, num_cull_distances);

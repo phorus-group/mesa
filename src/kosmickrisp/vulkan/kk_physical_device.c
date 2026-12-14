@@ -172,10 +172,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_blend_operation_advanced = true,
-      .EXT_border_color_swizzle = KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_border_color_swizzle = true,
       .EXT_calibrated_timestamps = true,
       .EXT_conditional_rendering = true,
-      .EXT_custom_border_color = KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_custom_border_color = true,
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
       .EXT_depth_clip_control = true,
@@ -194,6 +194,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
       .EXT_nested_command_buffer = true,
+      .EXT_non_seamless_cube_map = true,
       .EXT_post_depth_coverage = true,
       .EXT_primitive_restart_index = true,
       .EXT_primitive_topology_list_restart = true,
@@ -237,9 +238,11 @@ kk_get_device_features(
       .depthClamp = true,
       .drawIndirectFirstInstance = true,
       .dualSrcBlend = true,
+      /* Lines through Metal's fill mode, points through a geometry shader,
+       * see kk_create_polygon_point_gs */
+      .fillModeNonSolid = true,
       .fragmentStoresAndAtomics = true,
       .fullDrawIndexUint32 = true,
-      .fillModeNonSolid = true,
       .geometryShader = true,
       .imageCubeArray = true,
       .independentBlend = true,
@@ -359,6 +362,8 @@ kk_get_device_features(
 
       /* Vulkan 1.4 */
       .bresenhamLines = true,
+      /* In the fragment shader, see kk_nir_lower_line_stipple */
+      .stippledBresenhamLines = true,
       .dynamicRenderingLocalRead = true,
       .globalPriorityQuery = true,
       .hostImageCopy = true,
@@ -516,6 +521,9 @@ kk_get_device_features(
       .nestedCommandBufferRendering = true,
       .nestedCommandBufferSimultaneousUse = true,
 
+      /* VK_EXT_non_seamless_cube_map */
+      .nonSeamlessCubeMap = true,
+
       /* VK_EXT_primitive_restart_index */
       .primitiveRestartIndex = true,
 
@@ -638,7 +646,7 @@ kk_get_device_properties(
       .maxGeometryOutputComponents = 128,
       .maxGeometryOutputVertices = 1024,
       .maxGeometryTotalOutputComponents = 1024,
-      .maxFragmentInputComponents = 128,
+      .maxFragmentInputComponents = 124,
       .maxFragmentOutputAttachments = KK_MAX_RTS,
       .maxFragmentDualSrcAttachments = 1,
       .maxFragmentCombinedOutputResources = KK_MAX_DESCRIPTORS,
@@ -650,7 +658,7 @@ kk_get_device_properties(
                                   pdev->info.max_workgroup_count[2]},
       .subPixelPrecisionBits = 8,
       .subTexelPrecisionBits = 8,
-      .mipmapPrecisionBits = 8,
+      .mipmapPrecisionBits = 6,
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = UINT16_MAX,
       .maxSamplerLodBias = 15,
@@ -859,7 +867,7 @@ kk_get_device_properties(
       .earlyFragmentMultisampleCoverageAfterSampleCounting = true,
       .earlyFragmentSampleMaskTestBeforeSampleCounting = false,
       .depthStencilSwizzleOneSupport = true,
-      .polygonModePointSize = false,
+      .polygonModePointSize = true,
       .nonStrictSinglePixelWideLinesUseParallelogram = false,
       .nonStrictWideLinesUseParallelogram = false,
 
@@ -1187,7 +1195,9 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->disabled_workarounds |= BITFIELD64_BIT(8);
       settings->disabled_workarounds |= BITFIELD64_BIT(11);
       settings->disabled_workarounds |= BITFIELD64_BIT(12);
-      settings->disabled_workarounds |= BITFIELD64_BIT(18);
+      /* 18 stays on: message_passing fragment cases with the guard in an
+       * image still read a stale payload after the barrier on macOS 27.2
+       * with an M5. */
       settings->disabled_workarounds |= BITFIELD64_BIT(20);
    }
    /* M5 only workarounds */

@@ -33,6 +33,7 @@
 static void
 zink_kopper_set_present_mode_for_interval(struct kopper_displaytarget *cdt, int interval)
 {
+   cdt->swap_interval = interval;
 #if DETECT_OS_WINDOWS
     // not hooked up yet so let's not sabotage benchmarks
     cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
@@ -80,6 +81,11 @@ init_dt_type(struct kopper_displaytarget *cdt)
       cdt->type = KOPPER_WIN32;
       break;
 #endif
+#ifdef VK_USE_PLATFORM_METAL_EXT
+   case VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT:
+      cdt->type = KOPPER_METAL;
+      break;
+#endif
    default:
       UNREACHABLE("unsupported!");
    }
@@ -116,6 +122,13 @@ kopper_CreateSurface(struct zink_screen *screen, struct kopper_displaytarget *cd
    case VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: {
       VkWin32SurfaceCreateInfoKHR *win32 = (VkWin32SurfaceCreateInfoKHR *)&cdt->info.bos;
       error = VKSCR(CreateWin32SurfaceKHR)(screen->instance, win32, NULL, &surface);
+      break;
+   }
+#endif
+#ifdef VK_USE_PLATFORM_METAL_EXT
+   case VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT: {
+      VkMetalSurfaceCreateInfoEXT *metal = (VkMetalSurfaceCreateInfoEXT *)&cdt->info.bos;
+      error = VKSCR(CreateMetalSurfaceEXT)(screen->instance, metal, NULL, &surface);
       break;
    }
 #endif
@@ -248,6 +261,13 @@ find_dt_entry(struct zink_screen *screen, const struct kopper_displaytarget *cdt
       break;
    }
 #endif
+#ifdef VK_USE_PLATFORM_METAL_EXT
+   case KOPPER_METAL: {
+      VkMetalSurfaceCreateInfoEXT *metal = (VkMetalSurfaceCreateInfoEXT *)&cdt->info.bos;
+      he = _mesa_hash_table_search(&screen->dts, metal->pLayer);
+      break;
+   }
+#endif
    default:
       UNREACHABLE("unsupported!");
    }
@@ -328,6 +348,7 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
    switch (cdt->type) {
    case KOPPER_X11:
    case KOPPER_WIN32:
+   case KOPPER_METAL:
       /* With Xcb, minImageExtent, maxImageExtent, and currentExtent must always equal the window size.
        * ...
        * Due to above restrictions, it is only possible to create a new swapchain on this
@@ -465,6 +486,7 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
             break;
          case KOPPER_WAYLAND:
          case KOPPER_WIN32:
+         case KOPPER_METAL:
             _mesa_hash_table_init(&screen->dts, screen, _mesa_hash_pointer, _mesa_key_pointer_equal);
             break;
          default:
@@ -512,7 +534,7 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
       goto out;
 
    if (update_swapchain(screen, cdt, width, height) != VK_SUCCESS)
-      goto out;
+      goto out_surface;
 
    simple_mtx_lock(&screen->dt_lock);
    switch (cdt->type) {
@@ -537,6 +559,13 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
       break;
    }
 #endif
+#ifdef VK_USE_PLATFORM_METAL_EXT
+   case KOPPER_METAL: {
+      VkMetalSurfaceCreateInfoEXT *metal = (VkMetalSurfaceCreateInfoEXT *)&cdt->info.bos;
+      _mesa_hash_table_insert(&screen->dts, metal->pLayer, cdt);
+      break;
+   }
+#endif
    default:
       UNREACHABLE("unsupported!");
    }
@@ -556,6 +585,12 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
    return cdt;
 
 //moar cleanup
+out_surface:
+   /* a swapchain whose image list could not be allocated has no images */
+   if (cdt->swapchain && !cdt->swapchain->images)
+      cdt->swapchain->num_images = 0;
+   destroy_swapchain(screen, cdt->swapchain);
+   VKSCR(DestroySurfaceKHR)(screen->instance, cdt->surface, NULL);
 out:
    FREE(cdt);
    return NULL;
@@ -950,6 +985,21 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
          cpi->regions[i].layer = boxes[i].z;
       }
       cpi->info.pNext = &cpi->rinfo;
+   }
+   /* FIFO has no swap interval of its own; Mesa's Metal WSI takes the GL
+    * one through VkPresentIntervalsInfoMESA and shows each frame for that
+    * many refreshes at least. Other drivers are not given the private
+    * struct.
+    */
+   if (cdt->type == KOPPER_METAL && cdt->swap_interval > 1 &&
+       zink_driverid(screen) == VK_DRIVER_ID_MESA_KOSMICKRISP &&
+       cdt->swapchain->scci.presentMode == VK_PRESENT_MODE_FIFO_KHR) {
+      cpi->interval = cdt->swap_interval;
+      cpi->iinfo.sType = VK_STRUCTURE_TYPE_PRESENT_INTERVALS_INFO_MESA;
+      cpi->iinfo.pNext = cpi->info.pNext;
+      cpi->iinfo.swapchainCount = 1;
+      cpi->iinfo.pIntervals = &cpi->interval;
+      cpi->info.pNext = &cpi->iinfo;
    }
    /* Ex GLX_EXT_buffer_age:
     *

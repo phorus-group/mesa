@@ -13,6 +13,12 @@
 #include <Metal/MTL4RenderPipeline.h>
 #include <Metal/MTLDevice.h>
 
+#include <limits.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
 /* Compiler */
 mtl_compiler *
 mtl_new_compiler(mtl_device *device)
@@ -38,7 +44,8 @@ mtl_library *
 mtl_new_library(mtl_compiler *compiler, const char *src,
                 enum mtl_language_version msl_version,
                 enum mtl_math_mode math_mode,
-                enum mtl_math_floating_point_functions math_fp_fns)
+                enum mtl_math_floating_point_functions math_fp_fns,
+                bool preserve_invariance)
 {
    @autoreleasepool {
       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
@@ -48,6 +55,7 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
       opts.languageVersion = (MTLLanguageVersion)msl_version;
       opts.mathMode = (MTLMathMode)math_mode;
       opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
+      opts.preserveInvariance = preserve_invariance;
 
       MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
       desc.source = ns_src;
@@ -58,6 +66,19 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
 
       if (lib == nil) {
          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);
+
+         const char *dir = getenv("MESA_KK_FAILED_MSL_DIR");
+         if (dir) {
+            static _Atomic uint32_t count;
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path), "%s/%d-%u.metal", dir, getpid(), count++);
+            FILE *f = fopen(path, "w");
+            if (f) {
+               fputs(src, f);
+               fclose(f);
+               fprintf(stderr, "MSL written to %s\n", path);
+            }
+         }
       }
 
       return lib;
@@ -164,6 +185,50 @@ mtl_render_pipeline_descriptor_set_raster_sample_count(mtl_render_pipeline_descr
 }
 
 void
+mtl_render_pipeline_descriptor_set_alpha_to_coverage(mtl_render_pipeline_descriptor *descriptor,
+                                                     bool enabled)
+{
+   @autoreleasepool {
+      MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+      desc.alphaToCoverageState = enabled ? MTL4AlphaToCoverageStateEnabled
+                                          : MTL4AlphaToCoverageStateDisabled;
+   }
+}
+
+void
+mtl_render_pipeline_descriptor_set_alpha_to_one(mtl_render_pipeline_descriptor *descriptor,
+                                                bool enabled)
+{
+   @autoreleasepool {
+      MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+      desc.alphaToOneState = enabled ? MTL4AlphaToOneStateEnabled
+                                     : MTL4AlphaToOneStateDisabled;
+   }
+}
+
+void
+mtl_render_pipeline_descriptor_set_color_attachment_blend(mtl_render_pipeline_descriptor *descriptor,
+                                                          uint8_t index,
+                                                          const struct mtl_color_attachment_blend *blend)
+{
+   @autoreleasepool {
+      MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+      MTL4RenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[index];
+      att.writeMask = (MTLColorWriteMask)blend->write_mask;
+      att.blendingState = blend->blend_enable ? MTL4BlendStateEnabled
+                                              : MTL4BlendStateDisabled;
+      if (blend->blend_enable) {
+         att.sourceRGBBlendFactor = (MTLBlendFactor)blend->src_rgb;
+         att.destinationRGBBlendFactor = (MTLBlendFactor)blend->dst_rgb;
+         att.rgbBlendOperation = (MTLBlendOperation)blend->rgb_op;
+         att.sourceAlphaBlendFactor = (MTLBlendFactor)blend->src_alpha;
+         att.destinationAlphaBlendFactor = (MTLBlendFactor)blend->dst_alpha;
+         att.alphaBlendOperation = (MTLBlendOperation)blend->alpha_op;
+      }
+   }
+}
+
+void
 mtl_render_pipeline_descriptor_set_rasterization_enabled(mtl_render_pipeline_descriptor *descriptor,
                                                          bool enabled)
 {
@@ -183,9 +248,22 @@ mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(mtl_render_pip
    }
 }
 
+void
+mtl_render_pipeline_descriptor_set_support_indirect_command_buffers(mtl_render_pipeline_descriptor *descriptor,
+                                                                    bool enabled)
+{
+   @autoreleasepool {
+      MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+      desc.supportIndirectCommandBuffers =
+         enabled ? MTL4IndirectCommandBufferSupportStateEnabled
+                 : MTL4IndirectCommandBufferSupportStateDisabled;
+   }
+}
+
 /* Render pipeline */
 mtl_render_pipeline_state *
-mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *descriptor)
+mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *descriptor,
+                        bool report_failure)
 {
    @autoreleasepool {
       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
@@ -195,7 +273,7 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
       id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
                                                                                  error:&error];
 
-      if (pipeline == nil) {
+      if (pipeline == nil && report_failure) {
          fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
       }
 

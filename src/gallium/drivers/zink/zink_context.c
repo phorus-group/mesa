@@ -2548,6 +2548,8 @@ zink_set_sampler_views(struct pipe_context *pctx,
          struct zink_sampler_view *b = zink_sampler_view(pview);
 
          if (a == b) {
+            if (b && b->cube_array)
+               ctx->di.cubes[shader_type] |= BITFIELD_BIT(start_slot + i);
             continue;
          }
 
@@ -2639,6 +2641,7 @@ zink_set_sampler_views(struct pipe_context *pctx,
    for (unsigned i = 0; i < unbind_num_trailing_slots; ++i) {
       unsigned slot = start_slot + num_views + i;
       update |= !!ctx->sampler_views[shader_type][slot];
+      ctx->di.cubes[shader_type] &= ~BITFIELD_BIT(slot);
       unbind_samplerview(ctx, shader_type, slot);
       pipe_sampler_view_reference(&ctx->sampler_views[shader_type][slot], NULL);
       update_descriptor_state_sampler(ctx, shader_type, slot, NULL);
@@ -3879,6 +3882,11 @@ zink_batch_rp(struct zink_context *ctx)
       ctx->rp_tc_info_updated = false;
    }
    bool maybe_has_query_ends = !ctx->track_renderpasses || ctx->dynamic_fb.tc_info.has_query_ends;
+   /* a query that would share a Vulkan query begun before this renderpass
+    * waits for it to end, which can only happen outside of the renderpass
+    */
+   if (maybe_has_query_ends && !ctx->queries_disabled && zink_query_resume_conflicts(ctx))
+      maybe_has_query_ends = false;
    ctx->queries_in_rp = maybe_has_query_ends;
    /* if possible, out-of-renderpass resume any queries that were stopped when previous rp ended */
    if (!ctx->queries_disabled && !maybe_has_query_ends && !list_is_empty(&ctx->suspended_queries)) {
@@ -4682,6 +4690,7 @@ zink_set_framebuffer_state(struct pipe_context *pctx,
          zink_gfx_mesh_pipeline_state_dirty(ctx);
    }
    ctx->gfx_pipeline_state.rast_samples = rast_samples;
+   zink_update_fs_key_depth_bias(ctx);
 
    /* this is an ideal time to oom or rp limit flush since it won't split a renderpass */
    if (batch_needs_flush(ctx) && !ctx->unordered_blitting)
@@ -6390,6 +6399,11 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
             ctx->gfx_pipeline_state.shader_keys.key[pstage].key.vs_base.robust_access = true;
          ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_FRAGMENT].key.fs.robust_access = true;
       }
+   } else {
+      /* a program with a generated geometry shader takes the full keys, and its fragment
+       * shader variant has to match lower_depth_bias (zink_set_fs_key_depth_bias)
+       */
+      ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_FRAGMENT].size = sizeof(struct zink_fs_key);
    }
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->rendering_state_cache); i++)
       _mesa_set_init(&ctx->rendering_state_cache[i], ctx, hash_rendering_state, equals_rendering_state);

@@ -47,10 +47,18 @@ zink_resume_cs_query(struct zink_context *ctx);
 void
 zink_prune_query(struct zink_batch_state *bs, struct zink_query *query);
 void
+zink_batch_recycle_queries(struct zink_context *ctx, struct zink_batch_state *bs);
+void
 zink_query_sync(struct zink_context *ctx, struct zink_query *query);
 
 void
 zink_query_update_gs_states(struct zink_context *ctx);
+
+void
+zink_query_apply_changes(struct zink_context *ctx);
+
+bool
+zink_query_resume_conflicts(struct zink_context *ctx);
 
 void
 zink_start_conditional_render(struct zink_context *ctx);

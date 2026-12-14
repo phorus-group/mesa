@@ -8,8 +8,24 @@
 
 #include "vk_format.h"
 
+#import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
+#include <objc/runtime.h>
+
+#include "util/macros.h"
+
+const CAMetalLayer *
+wsi_metal_layer_retain(const CAMetalLayer *metal_layer)
+{
+   return [(CAMetalLayer *)metal_layer retain];
+}
+
+void
+wsi_metal_layer_release(const CAMetalLayer *metal_layer)
+{
+   [(CAMetalLayer *)metal_layer release];
+}
 
 void
 wsi_metal_layer_size(const CAMetalLayer *metal_layer,
@@ -135,18 +151,78 @@ get_color_space_info(VkColorSpaceKHR color_space, CGColorSpaceRef *cg_color_spac
    return VK_SUCCESS;
 }
 
-void
-wsi_metal_layer_set_immediate(const CAMetalLayer *metal_layer,
-                              bool enable_immediate)
+/* Looks at the screen and the window showing the layer: the highest refresh
+ * rate in Hz of the screen, or 0 when no screen reports one, and whether
+ * the window is minimized or not visible (ordered out, as a hidden window
+ * is), which shows none of the layer's frames. Main thread only: the walk
+ * goes through the view and the window that host the layer, which only the
+ * main thread may touch.
+ *
+ * AppKit is looked up rather than linked. A process that never loaded it has
+ * no views and no screens to ask.
+ */
+static uint32_t
+screen_max_refresh_rate(const CAMetalLayer *metal_layer, bool *window_hidden)
 {
-   metal_layer.displaySyncEnabled = !enable_immediate;
+   *window_hidden = false;
+
+   Class view_class = objc_getClass("NSView");
+   Class screen_class = objc_getClass("NSScreen");
+   if (!view_class || !screen_class)
+      return 0;
+
+   /* A layer-backed view is the delegate of its layer. The layer we got may
+    * also be a sublayer of one. */
+   NSScreen *screen = nil;
+   for (CALayer *layer = (CALayer *)metal_layer; layer; layer = layer.superlayer) {
+      id delegate = layer.delegate;
+      if ([delegate isKindOfClass:view_class]) {
+         NSWindow *window = ((NSView *)delegate).window;
+         *window_hidden = window && (window.miniaturized || !window.visible);
+         screen = window.screen;
+         break;
+      }
+   }
+   /* A layer outside any window, or a window entirely offscreen. */
+   if (!screen)
+      screen = [screen_class mainScreen];
+   if (!screen)
+      return 0;
+
+   NSInteger rate = screen.maximumFramesPerSecond;
+   return rate > 0 ? (uint32_t)MIN2(rate, 1000) : 0;
+}
+
+void
+wsi_metal_layer_query_refresh_rate(const CAMetalLayer *metal_layer,
+                                   void (*refresh_rate_handler)(void *, uint32_t, bool),
+                                   void *data)
+{
+   if ([NSThread isMainThread]) {
+      @autoreleasepool {
+         bool hidden;
+         uint32_t rate = screen_max_refresh_rate(metal_layer, &hidden);
+         refresh_rate_handler(data, rate, hidden);
+      }
+      return;
+   }
+
+   CAMetalLayer *layer = [(CAMetalLayer *)metal_layer retain];
+   dispatch_async(dispatch_get_main_queue(), ^{
+      @autoreleasepool {
+         bool hidden;
+         uint32_t rate = screen_max_refresh_rate(layer, &hidden);
+         refresh_rate_handler(data, rate, hidden);
+      }
+      [layer release];
+   });
 }
 
 VkResult
 wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
    uint32_t width, uint32_t height, uint32_t image_count,
    VkFormat format, VkColorSpaceKHR color_space,
-   bool enable_opaque, bool enable_immediate, bool framebuffer_only)
+   bool enable_opaque, bool framebuffer_only)
 {
    @autoreleasepool {
       MTLPixelFormat metal_format;
@@ -170,7 +246,14 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
       metal_layer.maximumDrawableCount = image_count;
       metal_layer.drawableSize = (CGSize){.width = width, .height = height};
       metal_layer.opaque = enable_opaque;
-      metal_layer.displaySyncEnabled = !enable_immediate;
+      /* Display sync stays off in every present mode. FIFO presents are
+       * paced with a minimum duration instead (wsi_metal_layer_present).
+       * When the layer goes straight to the display (fullscreen), that lets
+       * a variable refresh rate panel follow an application that renders
+       * below its maximum rate rather than holding each frame to the next
+       * vsync; in a window the compositor still shows frames on the panel's
+       * refresh. */
+      metal_layer.displaySyncEnabled = NO;
       metal_layer.pixelFormat = metal_format;
 
       metal_layer.colorspace = cg_color_space;
@@ -282,16 +365,86 @@ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr)
    [(id<CAMetalDrawable>)drawable_ptr release];
 }
 
+void *
+wsi_metal_create_fetch_queue(void)
+{
+   dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+      DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+   return dispatch_queue_create("org.mesa3d.wsi.metal.fetch", attr);
+}
+
+void
+wsi_metal_release_fetch_queue(void *queue)
+{
+   /* A fetch still queued holds its own reference to the queue. */
+   dispatch_release((dispatch_queue_t)queue);
+}
+
+void
+wsi_metal_layer_fetch_drawable(void *queue, const CAMetalLayer *metal_layer,
+                               void (*done)(void *, CAMetalDrawable *),
+                               void *data)
+{
+   CAMetalLayer *layer = [(CAMetalLayer *)metal_layer retain];
+   dispatch_async((dispatch_queue_t)queue, ^{
+      done(data, wsi_metal_layer_acquire_drawable(layer));
+      [layer release];
+   });
+}
+
+/* What a presented handler block captures. Metal may release a handler
+ * block without calling it, and then nothing else would tell the swapchain
+ * that the present is over, so the object calls the handler when it is
+ * freed if the block did not. Either way the handler runs exactly once:
+ * the block holds the only other reference, so it has returned before the
+ * object is freed. */
+@interface MesaWsiMetalPresentedToken : NSObject {
+@public
+   void (*handler)(void *, uint64_t, bool, double);
+   void *data;
+   uint64_t present_id;
+   bool paced;
+   bool called;
+}
+- (void)callWithPresentedTime:(double)presented_time;
+@end
+
+@implementation MesaWsiMetalPresentedToken
+- (void)callWithPresentedTime:(double)presented_time
+{
+   if (called)
+      return;
+   called = true;
+   handler(data, present_id, paced, presented_time);
+}
+
+- (void)dealloc
+{
+   [self callWithPresentedTime:-1.0];
+   [super dealloc];
+}
+@end
+
 void
 wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
-                                      void (*presented_handler)(void *, uint64_t),
-                                      void *present_info_ptr, uint64_t present_id)
+                                      void (*presented_handler)(void *, uint64_t,
+                                                                bool, double),
+                                      void *data, uint64_t present_id,
+                                      bool paced)
 {
    @autoreleasepool {
       id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_ptr;
+      MesaWsiMetalPresentedToken *token =
+         [[MesaWsiMetalPresentedToken alloc] init];
+      token->handler = presented_handler;
+      token->data = data;
+      token->present_id = present_id;
+      token->paced = paced;
       [drawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
-         presented_handler(present_info_ptr, present_id);
+         [token callWithPresentedTime:mtlDrwbl.presentedTime];
       }];
+      /* The block copy addPresentedHandler: made holds the token now. */
+      [token release];
    }
 }
 
@@ -327,7 +480,8 @@ wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *contex
 void
 wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
    CAMetalDrawable **drawable_ptr, void *buffer,
-   uint32_t width, uint32_t height, uint32_t row_pitch)
+   uint32_t width, uint32_t height, uint32_t row_pitch,
+   double min_duration)
 {
    @autoreleasepool {
       id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
@@ -351,7 +505,10 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
          destinationLevel:0
          destinationOrigin:MTLOriginMake(0, 0, 0)];
       [commandEncoder endEncoding];
-      [commandBuffer presentDrawable:drawable];
+      if (min_duration > 0.0)
+         [commandBuffer presentDrawable:drawable afterMinimumDuration:min_duration];
+      else
+         [commandBuffer presentDrawable:drawable];
       [commandBuffer commit];
 
       *drawable_ptr = nil;
@@ -359,39 +516,17 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
 }
 
 void
-wsi_metal_layer_present(CAMetalDrawable **drawable_ptr)
+wsi_metal_layer_present(CAMetalDrawable **drawable_ptr, double min_duration)
 {
    @autoreleasepool {
       id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
-      [drawable present];
+      /* The duration counts from when the previous drawable of the layer was
+       * shown. */
+      if (min_duration > 0.0)
+         [drawable presentAfterMinimumDuration:min_duration];
+      else
+         [drawable present];
 
       *drawable_ptr = nil;
    }
-}
-
-void
-wsi_metal_layer_make_queue_resident(const CAMetalLayer *metal_layer,
-   void *mtl4_command_queue)
-{
-/* Metal4 was introduced in macOS26 */
-#if defined(MAC_OS_VERSION_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_26_0
-   @autoreleasepool {
-      id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)mtl4_command_queue;
-      [queue addResidencySet:metal_layer.residencySet];
-      [metal_layer.residencySet requestResidency];
-   }
-#endif
-}
-
-void
-wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
-   void *mtl4_command_queue)
-{
-/* Metal4 was introduced in macOS26 */
-#if defined(MAC_OS_VERSION_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_26_0
-   @autoreleasepool {
-      id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)mtl4_command_queue;
-      [queue removeResidencySet:metal_layer.residencySet];
-   }
-#endif
 }

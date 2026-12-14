@@ -14,6 +14,7 @@
 #include "kk_descriptor_set_layout.h"
 #include "kk_entrypoints.h"
 #include "kk_format.h"
+#include "kk_icb.h"
 #include "kk_image_view.h"
 #include "kk_physical_device.h"
 #include "kk_query_pool.h"
@@ -66,6 +67,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    cmd->ts_shared.heap = NULL;
    cmd->ts_written = false;
    kk_timestamp_entries_release(dev, &cmd->ts_entries);
+   kk_icbs_release(dev, &cmd->icbs);
 }
 
 /* Ends Metal command buffer recording and returns allocator to pool for reuse */
@@ -144,6 +146,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->ts_fills);
    util_dynarray_fini(&cmd->ts_stage_map);
    util_dynarray_fini(&cmd->ts_entries);
+   util_dynarray_fini(&cmd->icbs);
 
    vk_free(&pool->vk.alloc, cmd);
 }
@@ -177,6 +180,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->ts_fills = UTIL_DYNARRAY_INIT;
    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
    cmd->ts_entries = UTIL_DYNARRAY_INIT;
+   cmd->icbs = UTIL_DYNARRAY_INIT;
    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
    cmd->post_render_stats = UTIL_DYNARRAY_INIT;
 
@@ -1255,9 +1259,6 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
                     bool pre_gfx, enum libkk_program idx, void *data,
                     size_t data_size)
 {
-   /* KK_WORKAROUND_19 */
-   assert(grid.mode != KK_GRID_INDIRECT_LOCAL);
-
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
 
@@ -1346,11 +1347,16 @@ kk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 }
 
 static enum mtl_store_action
-kk_get_attachment_store_op(const struct kk_attachment *attachment,
+kk_get_attachment_store_op(const struct kk_attachment *attachment, bool split,
                            bool force_store,
                            bool rendering_to_whole_framebuffer,
                            VkImageAspectFlags aspect)
 {
+   /* The next render encoder of the pass loads what a split stores, and the
+    * last one resolves. */
+   if (split)
+      return MTL_STORE_ACTION_STORE;
+
    bool renderpass_resolve = kk_attachment_do_renderpass_resolve(
       attachment, rendering_to_whole_framebuffer, aspect);
    force_store |=
@@ -1376,7 +1382,7 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
 }
 
 void
-kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool split)
 {
    if (!cmd->metal.render)
       return;
@@ -1384,7 +1390,7 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
    struct kk_rendering_state *render = &cmd->state.gfx.render;
    mtl_render_encoder *encoder = cs_get_render(cmd);
 
-   force_store |= render->force_attachment_store;
+   bool force_store = render->force_attachment_store;
 
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       uint32_t logical_index = cmd->state.gfx.render.color_map[i];
@@ -1392,7 +1398,7 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
       if (render->color_att[i].iview &&
           logical_index != MESA_VK_ATTACHMENT_UNUSED) {
          enum mtl_store_action store_action = kk_get_attachment_store_op(
-            &render->color_att[i], force_store,
+            &render->color_att[i], split, force_store,
             render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_COLOR_BIT);
 
          mtl_render_set_color_store_action(encoder, store_action,
@@ -1403,12 +1409,12 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
    enum mtl_store_action stencil_store_action = MTL_STORE_ACTION_UNKNOWN;
    if (render->depth_att.iview) {
       depth_store_action = kk_get_attachment_store_op(
-         &render->depth_att, force_store,
+         &render->depth_att, split, force_store,
          render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_DEPTH_BIT);
    }
    if (render->stencil_att.iview) {
       stencil_store_action = kk_get_attachment_store_op(
-         &render->stencil_att, force_store,
+         &render->stencil_att, split, force_store,
          render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_STENCIL_BIT);
    }
    bool ds_resolve_dont_care =
@@ -1580,24 +1586,9 @@ kk_CmdInsertDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer,
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, _commandBuffer);
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
-   struct kk_physical_device *pdev = kk_device_physical(dev);
 
-   if (pdev->settings.gpu_capture_enabled &&
-       !pdev->settings.gpu_capture_immediately) {
-      if (!dev->gpu_capture_active &&
-          strcmp(pLabelInfo->pLabelName, "capture-marker,begin_capture") == 0) {
-         dev->gpu_capture_active = true;
-         mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir);
-         return;
-      }
-
-      if (dev->gpu_capture_active &&
-          strcmp(pLabelInfo->pLabelName, "capture-marker,end_capture") == 0) {
-         mtl_stop_gpu_capture();
-         dev->gpu_capture_active = false;
-         return;
-      }
-   }
+   if (kk_device_capture_label(dev, pLabelInfo->pLabelName))
+      return;
 
    /* We purposely don't call the common implementation here. It makes
     * debug regions that last until the next vkCmdInsertDebugUtilsLabelEXT()
