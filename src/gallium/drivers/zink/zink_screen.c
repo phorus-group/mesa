@@ -634,9 +634,10 @@ zink_init_shader_caps(struct zink_screen *screen)
       caps->fp16_derivatives = false;
 
       caps->fp16 =
-         screen->info.feats12.shaderFloat16 ||
-         (screen->info.have_KHR_shader_float16_int8 &&
-          screen->info.shader_float16_int8_feats.shaderFloat16);
+         i == MESA_SHADER_FRAGMENT &&
+         (screen->info.feats12.shaderFloat16 ||
+          (screen->info.have_KHR_shader_float16_int8 &&
+           screen->info.shader_float16_int8_feats.shaderFloat16));
       caps->fp16_no_denorms = caps->fp16 && !screen->info.props12.shaderDenormPreserveFloat16
          && screen->info.props12.shaderDenormFlushToZeroFloat16;
       caps->glsl_16bit_load_dst = true;
@@ -1131,7 +1132,8 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    /* Sparse texture */
    caps->max_sparse_texture_size =
-      screen->info.feats.features.sparseResidencyImage2D ?
+      screen->info.feats.features.sparseResidencyImage2D &&
+      screen->info.feats.features.sparseResidencyImage3D ?
       caps->max_texture_2d_size : 0;
    caps->max_sparse_3d_texture_size =
       screen->info.feats.features.sparseResidencyImage3D ?
@@ -1142,9 +1144,11 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->sparse_texture_full_array_cube_mipmaps =
       screen->info.feats.features.sparseResidencyImage2D;
    caps->query_sparse_texture_residency =
+      caps->max_sparse_texture_size &&
       screen->info.feats.features.sparseResidency2Samples &&
       screen->info.feats.features.shaderResourceResidency;
    caps->clamp_sparse_texture_lod =
+      caps->max_sparse_texture_size &&
       screen->info.feats.features.shaderResourceMinLod &&
       screen->info.feats.features.sparseResidency2Samples &&
       screen->info.feats.features.shaderResourceResidency;
@@ -1916,9 +1920,9 @@ choose_pdev(struct zink_screen *screen, int64_t dev_major, int64_t dev_minor, ui
          return;
 
    } else {
-      VkPhysicalDevice pdev;
-      unsigned pdev_count = 1;
-      VkResult result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, &pdev);
+      VkPhysicalDevice pdevs[8], pdev;
+      unsigned pdev_count = ARRAY_SIZE(pdevs);
+      VkResult result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, pdevs);
       if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
          if (!screen->driver_name_is_inferred)
             mesa_loge("ZINK: vkEnumeratePhysicalDevices failed (%s)", vk_Result_to_str(result));
@@ -1926,6 +1930,18 @@ choose_pdev(struct zink_screen *screen, int64_t dev_major, int64_t dev_minor, ui
       }
       if (!pdev_count)
          return;
+      pdev = pdevs[0];
+#ifdef __APPLE__
+      for (unsigned i = 0; i < pdev_count; i++) {
+         VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+         VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+         VKSCR(GetPhysicalDeviceProperties2)(pdevs[i], &props);
+         if (driver.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP) {
+            pdev = pdevs[i];
+            break;
+         }
+      }
+#endif
       screen->pdev = pdev;
    }
    VKSCR(GetPhysicalDeviceProperties)(screen->pdev, &screen->info.props);

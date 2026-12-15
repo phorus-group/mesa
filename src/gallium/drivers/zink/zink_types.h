@@ -681,6 +681,7 @@ struct zink_batch_state {
 
    struct set active_queries; /* zink_query objects which were active at some point in this batch */
    struct util_dynarray dead_querypools;
+   struct util_dynarray freed_queries; /* query ids freed in this batch: zink_batch_recycle_queries */
 
    struct util_dynarray freed_sparse_backing_bos;
 
@@ -957,7 +958,7 @@ struct zink_gfx_pipeline_state {
    uint32_t feedback_loop : 1;
    uint32_t feedback_loop_zs : 1;
    uint32_t rast_attachment_order : 1;
-   uint32_t pad : 1;
+   uint32_t depth_bias_persample : 1; //per-sample shading for lower_depth_bias (zink_set_fs_key_depth_bias)
    uint32_t rp_state : 16;
    VkSampleMask sample_mask;
    uint32_t blend_id;
@@ -1050,6 +1051,7 @@ struct zink_gfx_push_constant {
    uint32_t line_stipple_pattern;
    float viewport_scale[2];
    float line_width;
+   float depth_bias[3]; //constant, slope factor, clamp
 };
 
 /* The order of the enums MUST match the order of the zink_gfx_push_constant
@@ -1064,6 +1066,7 @@ enum zink_gfx_push_constant_member {
    ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN,
    ZINK_GFX_PUSHCONST_VIEWPORT_SCALE,
    ZINK_GFX_PUSHCONST_LINE_WIDTH,
+   ZINK_GFX_PUSHCONST_DEPTH_BIAS,
    ZINK_GFX_PUSHCONST_MAX
 };
 
@@ -1142,7 +1145,7 @@ struct zink_gfx_output_key {
          uint32_t feedback_loop : 1;
          uint32_t feedback_loop_zs : 1;
          uint32_t rast_attachment_order : 1;
-         uint32_t custom_sample_locations : 1;
+         uint32_t depth_bias_persample : 1;
          uint32_t rp_state : 16;
       };
       uint32_t key;
@@ -2163,10 +2166,21 @@ struct zink_context {
    struct list_head suspended_queries;
    struct list_head primitives_generated_queries;
    struct zink_query *vertices_query;
+   /* the pipeline statistics queries the one active Vulkan statistics query counts for */
+   struct list_head stats_queries;
+   struct zink_vk_query *curr_stats_query;
+   VkQueryPipelineStatisticFlags curr_stats_bits;
+   /* queries wait to begin with others, or lost a Vulkan query they share:
+    * the next draw or dispatch ends and begins every query (zink_query_apply_changes)
+    */
+   bool queries_changed;
+   /* the last vkCreateQueryPool failed, which is logged once until one works */
+   bool query_pool_failed;
    bool disable_fs;
    bool disable_color_writes;
    bool was_line_loop;
    bool was_using_depth_bias;
+   bool was_using_triangle_depth_bias; //was_using_depth_bias for filled triangles
    bool fs_query_active;
    bool occlusion_query_active;
    bool primitives_generated_active;

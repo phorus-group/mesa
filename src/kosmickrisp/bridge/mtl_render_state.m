@@ -87,6 +87,16 @@ mtl_render_pass_attachment_descriptor_set_slice(
 }
 
 void
+mtl_render_pass_attachment_descriptor_set_depth_plane(
+   mtl_render_pass_attachment_descriptor *descriptor, uint32_t depth_plane)
+{
+   @autoreleasepool {
+      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+      desc.depthPlane = depth_plane;
+   }
+}
+
+void
 mtl_render_pass_attachment_descriptor_set_load_action(
    mtl_render_pass_attachment_descriptor *descriptor,
    enum mtl_load_action action)
@@ -267,6 +277,10 @@ mtl_render_pass_descriptor_set_visibility_buffer(mtl_render_pass_descriptor *des
       MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
       id<MTLBuffer> buffer = (id<MTLBuffer>)visibility_buffer;
       desc.visibilityResultBuffer = buffer;
+      /* A Vulkan render pass can span several render encoders, and an
+       * occlusion query has to count the samples of all of them. Resetting a
+       * query's slot is vkCmdResetQueryPool's job, so no encoder resets it. */
+      desc.visibilityResultType = MTLVisibilityResultTypeAccumulate;
    }
 }
 

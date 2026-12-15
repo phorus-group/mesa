@@ -107,6 +107,7 @@ fields[member_idx].offset = offsetof(struct zink_gfx_push_constant, field);
    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN, line_stipple_pattern);
    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_VIEWPORT_SCALE, viewport_scale);
    PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_LINE_WIDTH, line_width);
+   PUSHCONST_MEMBER(ZINK_GFX_PUSHCONST_DEPTH_BIAS, depth_bias);
 
    pushconst = nir_variable_create(nir, nir_var_mem_push_const,
                                    glsl_struct_type(fields, ZINK_GFX_PUSHCONST_MAX, "struct", false),
@@ -114,6 +115,69 @@ fields[member_idx].offset = offsetof(struct zink_gfx_push_constant, field);
    pushconst->data.location = INT_MAX; //doesn't really matter
 
 #undef PUSHCONST_MEMBER
+}
+
+static bool
+lower_single_invocation_subgroup_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *val;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_subgroup_invocation:
+      val = nir_imm_intN_t(b, 0, intr->def.bit_size);
+      break;
+   case nir_intrinsic_elect:
+      val = nir_imm_true(b);
+      break;
+   case nir_intrinsic_ballot: {
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      comps[0] = nir_b2iN(b, intr->src[0].ssa, intr->def.bit_size);
+      for (unsigned i = 1; i < intr->def.num_components; i++)
+         comps[i] = nir_imm_intN_t(b, 0, intr->def.bit_size);
+      val = nir_vec(b, comps, intr->def.num_components);
+      break;
+   }
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_rotate:
+   case nir_intrinsic_quad_broadcast:
+   case nir_intrinsic_quad_swap_horizontal:
+   case nir_intrinsic_quad_swap_vertical:
+   case nir_intrinsic_quad_swap_diagonal:
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+      val = intr->src[0].ssa;
+      break;
+   case nir_intrinsic_quad_vote_any:
+   case nir_intrinsic_quad_vote_all:
+      val = intr->src[0].ssa;
+      break;
+   case nir_intrinsic_exclusive_scan: {
+      nir_const_value ident =
+         nir_alu_binop_identity(nir_intrinsic_reduction_op(intr), intr->def.bit_size);
+      nir_def *c = nir_build_imm(b, 1, intr->def.bit_size, &ident);
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < intr->def.num_components; i++)
+         comps[i] = c;
+      val = nir_vec(b, comps, intr->def.num_components);
+      break;
+   }
+   default:
+      return false;
+   }
+   nir_def_replace(&intr->def, val);
+   return true;
+}
+
+static bool
+lower_single_invocation_subgroups(nir_shader *shader)
+{
+   return nir_shader_intrinsics_pass(shader, lower_single_invocation_subgroup_instr,
+                                     nir_metadata_control_flow, NULL);
 }
 
 static bool
@@ -1029,6 +1093,104 @@ lower_dual_blend(nir_shader *shader)
    }
    nir_shader_preserve_all_metadata(shader);
    return progress;
+}
+
+struct lower_depth_bias_state {
+   nir_def *own; //the frag coord load the bias is computed from
+   nir_def *biased; //the frag coord with the biased z
+   nir_variable *var; //the frag coord input, or NULL
+   unsigned var_frac; //its first component before it was widened to vec4
+};
+
+static bool
+lower_depth_bias_read(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct lower_depth_bias_state *state = data;
+   if (&intr->def == state->own)
+      return false;
+   if (intr->intrinsic == nir_intrinsic_load_frag_coord) {
+      nir_def_rewrite_uses(&intr->def, state->biased);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   if (intr->intrinsic != nir_intrinsic_load_deref || !state->var)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (nir_deref_instr_get_variable(deref) != state->var)
+      return false;
+   assert(deref->deref_type == nir_deref_type_var);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value = nir_channels(b, state->biased,
+                                 BITFIELD_MASK(intr->def.num_components) << state->var_frac);
+   nir_def_rewrite_uses(&intr->def, value);
+   nir_instr_remove(&intr->instr);
+   /* its type is the one the input had before it was widened */
+   nir_deref_instr_remove_if_unused(deref);
+   return true;
+}
+
+/* A D24 format the device lacks is replaced with D32_SFLOAT(_S8_UINT)
+ * (zink_get_format), and the device applies the constant depth bias with the
+ * float rule: its unit depends on the exponent of the primitive's largest
+ * depth, so no constant factor gives GL's fixed-point step at every depth.
+ * The whole bias is computed here with the step of a 24-bit buffer and
+ * written as the depth, while the hardware bias is 0 (ZINK_ATOM_DEPTH_BIAS).
+ * gl_FragCoord.z reads see the biased depth, as they would with the
+ * hardware bias. On a multisampled framebuffer the shader runs per sample
+ * (depth_bias_persample), where z is the sample's, so each sample gets its
+ * own biased depth. The depth is declared with layout, greater or less when the
+ * bias has one sign for every fragment (zink_depth_bias_layout), so the device
+ * can still reject fragments by their interpolated depth before the shader.
+ */
+static bool
+lower_depth_bias_fs(nir_shader *shader, enum gl_frag_depth_layout layout)
+{
+   assert(layout == FRAG_DEPTH_LAYOUT_ANY || layout == FRAG_DEPTH_LAYOUT_GREATER ||
+          layout == FRAG_DEPTH_LAYOUT_LESS);
+   assert(!shader->info.fs.early_fragment_tests);
+   assert(!(shader->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)));
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   /* a second FragCoord variable is invalid SPIR-V, so z is read from the
+    * shader's own input when it has one; it may cover only the components
+    * the shader read
+    */
+   struct lower_depth_bias_state state = {0};
+   state.var = nir_find_variable_with_location(shader, nir_var_shader_in, VARYING_SLOT_POS);
+   nir_def *fc;
+   if (state.var) {
+      state.var_frac = state.var->data.location_frac;
+      state.var->type = glsl_vec4_type();
+      state.var->data.location_frac = 0;
+      fc = nir_load_var(&b, state.var);
+   } else {
+      fc = nir_load_frag_coord(&b);
+      BITSET_SET(shader->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+   }
+   state.own = fc;
+
+   nir_def *terms = nir_load_push_constant_zink(&b, 3, 32, nir_imm_int(&b, ZINK_GFX_PUSHCONST_DEPTH_BIAS));
+   nir_def *z = nir_channel(&b, fc, 2);
+   nir_def *slope = nir_fmax(&b, nir_fabs(&b, nir_ddx(&b, z)), nir_fabs(&b, nir_ddy(&b, z)));
+   nir_def *bias = nir_ffma(&b, nir_channel(&b, terms, 1), slope, nir_channel(&b, terms, 0));
+   /* a positive clamp is an upper bound, a negative one a lower bound */
+   nir_def *clamp = nir_channel(&b, terms, 2);
+   bias = nir_bcsel(&b, nir_fgt_imm(&b, clamp, 0.0), nir_fmin(&b, bias, clamp),
+                    nir_bcsel(&b, nir_flt(&b, clamp, nir_imm_float(&b, 0.0f)), nir_fmax(&b, bias, clamp), bias));
+   /* a fixed-point buffer saturates */
+   nir_def *biased_z = nir_fsat(&b, nir_fadd(&b, z, bias));
+   state.biased = nir_vector_insert_imm(&b, fc, biased_z, 2);
+
+   nir_shader_intrinsics_pass(shader, lower_depth_bias_read, nir_metadata_control_flow, &state);
+
+   nir_variable *out = nir_create_variable_with_location(shader, nir_var_shader_out, FRAG_RESULT_DEPTH,
+                                                         glsl_float_type());
+   /* the cursor is still after the bias */
+   nir_store_var(&b, out, biased_z, 1);
+   shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+   shader->info.fs.depth_layout = layout;
+   return nir_progress(true, impl, nir_metadata_none);
 }
 
 static bool
@@ -4315,7 +4477,7 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
          if (zink_fs_key_base(key)->color_mode == ZINK_FS_COLOR_DUAL && nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA1)) {
             NIR_PASS(_, nir, lower_dual_blend);
          }
-         if (zink_fs_key_base(key)->coord_replace_bits)
+         if (!zink_fs_key_base(key)->lower_depth_bias && zink_fs_key_base(key)->coord_replace_bits)
             NIR_PASS(_, nir, nir_lower_texcoord_replace, zink_fs_key_base(key)->coord_replace_bits, true, false);
          if (zink_fs_key_base(key)->point_coord_yinvert)
             NIR_PASS(_, nir, invert_point_coord);
@@ -4324,6 +4486,10 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
          if (nir->info.fs.uses_fbfetch_output) {
             nir_variable *fbfetch = NULL;
             NIR_PASS(_, nir, lower_fbfetch, &fbfetch, zink_fs_key_base(key)->fbfetch_ms);
+            need_optimize = true;
+         }
+         if (zink_fs_key_base(key)->lower_depth_bias) {
+            NIR_PASS(_, nir, lower_depth_bias_fs, zink_fs_key_base(key)->depth_bias_layout);
             need_optimize = true;
          }
          nir_foreach_shader_in_variable_safe(var, nir) {
@@ -5874,7 +6040,9 @@ zink_shader_init(struct zink_screen *screen, struct zink_shader *zs)
       subgroup_options.ballot_bit_size = 32;
       subgroup_options.ballot_components = 4;
       subgroup_options.lower_subgroup_masks = true;
-      if (!(screen->info.subgroup.supportedStages & mesa_to_vk_shader_stage(clamp_stage(&nir->info)))) {
+      bool single_invocation =
+         !(screen->info.subgroup.supportedStages & mesa_to_vk_shader_stage(clamp_stage(&nir->info)));
+      if (single_invocation) {
          subgroup_options.subgroup_size = 1;
          subgroup_options.lower_vote_trivial = true;
       }
@@ -5885,6 +6053,8 @@ zink_shader_init(struct zink_screen *screen, struct zink_shader *zs)
       subgroup_options.lower_shuffle = !(screen->base.caps.shader_subgroup_supported_features & PIPE_SHADER_SUBGROUP_FEATURE_SHUFFLE);
 
       NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_options);
+      if (single_invocation)
+         NIR_PASS(_, nir, lower_single_invocation_subgroups);
    }
 
    optimize_nir(nir, NULL, true);

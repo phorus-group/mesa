@@ -520,7 +520,17 @@ emit_dynamic_atoms(struct zink_context *ctx, uint32_t atoms, unsigned num_viewpo
          break;
       }
       case ZINK_ATOM_DEPTH_BIAS:
-         if (ctx->was_using_depth_bias)
+         if (zink_get_fs_base_key(ctx)->lower_depth_bias) {
+            /* the constant term in units of a 24-bit buffer */
+            const float bias[3] = {
+               rast_state->offset_units / (float)(1 << 24),
+               rast_state->offset_scale,
+               rast_state->offset_clamp,
+            };
+            VKCTX(CmdSetDepthBias)(bs->cmdbuf, 0.0f, 0.0f, 0.0f);
+            VKCTX(CmdPushConstants)(bs->cmdbuf, ctx->curr_program->base.layout, VK_SHADER_STAGE_ALL_GRAPHICS,
+                                    offsetof(struct zink_gfx_push_constant, depth_bias), sizeof(bias), bias);
+         } else if (ctx->was_using_depth_bias)
             VKCTX(CmdSetDepthBias)(bs->cmdbuf, rast_state->offset_units, rast_state->offset_clamp, rast_state->offset_scale);
          else
             VKCTX(CmdSetDepthBias)(bs->cmdbuf, 0.0f, 0.0f, 0.0f);
@@ -557,6 +567,18 @@ emit_dynamic_state(struct zink_context *ctx, bool pipeline_changed, unsigned num
    atoms &= ~skip_atoms;
    if (atoms)
       emit_dynamic_atoms<DYNAMIC_STATE>(ctx, atoms, num_viewports);
+
+   /* Without EDS3 the stipple factor and pattern are dynamic state of only
+    * the pipelines that enable line stipple (zink_create_gfx_pipeline), so
+    * they are set again whenever such a pipeline is bound */
+   if (DYNAMIC_STATE < ZINK_DYNAMIC_STATE3 && !uses_shobj &&
+       (BATCH_CHANGED || pipeline_changed ||
+        (atoms & BITFIELD_BIT(ZINK_ATOM_RASTERIZER))) &&
+       ctx->rast_state->hw_state.line_stipple_enable) {
+      VKCTX(CmdSetLineStippleEXT)(ctx->bs->cmdbuf,
+                                  ctx->rast_state->base.line_stipple_factor,
+                                  ctx->rast_state->base.line_stipple_pattern);
+   }
 }
 
 template <zink_dynamic_state DYNAMIC_STATE>
@@ -611,7 +633,8 @@ validate_atoms(const struct zink_context *ctx)
    assert(!ctx->memory_barrier || zink_is_atom_dirty(ctx, ZINK_ATOM_MEMORY_BARRIER));
    assert(!ctx->num_so_targets || zink_is_atom_dirty(ctx, ZINK_ATOM_STREAMOUT));
    assert(!ctx->need_barriers[0]->entries || zink_is_atom_dirty(ctx, ZINK_ATOM_BARRIERS));
-   assert((!ctx->vertices_query && list_is_empty(&ctx->primitives_generated_queries)) ||
+   assert((!ctx->vertices_query && list_is_empty(&ctx->primitives_generated_queries) &&
+           !ctx->queries_changed) ||
           zink_is_atom_dirty(ctx, ZINK_ATOM_GS_QUERIES));
    assert(!(zink_debug & ZINK_DEBUG_SYNC) || zink_is_atom_dirty(ctx, ZINK_ATOM_DEBUG_SYNC));
    assert(!ctx->shader_reads_drawid || zink_is_atom_dirty(ctx, ZINK_ATOM_DRAW_ID));
@@ -907,6 +930,8 @@ zink_draw_atoms(struct zink_context *ctx,
                zink_mark_atom_dirty(ctx, ZINK_ATOM_BARRIERS);
             break;
          case ZINK_ATOM_GS_QUERIES:
+            if (unlikely(ctx->queries_changed))
+               zink_query_apply_changes(ctx);
             if (ctx->vertices_query || !list_is_empty(&ctx->primitives_generated_queries)) {
                zink_mark_atom_dirty(ctx, ZINK_ATOM_GS_QUERIES);
                zink_query_update_gs_states(ctx);
@@ -1022,6 +1047,9 @@ zink_draw_atoms(struct zink_context *ctx,
                ctx->was_using_depth_bias = using_depth_bias;
                zink_mark_atom_dirty(ctx, ZINK_ATOM_DEPTH_BIAS);
             }
+            ctx->was_using_triangle_depth_bias = using_depth_bias && rast_prim == MESA_PRIM_TRIANGLES;
+            /* before ZINK_ATOM_PIPELINE, which compiles the fragment shader for it */
+            zink_update_fs_key_depth_bias(ctx);
             break;
          }
          case ZINK_ATOM_PIPELINE:
@@ -1380,6 +1408,8 @@ zink_draw_mesh_tasks(struct pipe_context *pctx, const struct pipe_grid_info *inf
                                 0, 1, &mb, 0, NULL, 0, NULL);
    }
 
+   if (unlikely(ctx->queries_changed))
+      zink_query_apply_changes(ctx);
    bool need_rp_update = !ctx->in_rp || ctx->rp_changed;
    zink_batch_rp(ctx);
    /* check dead swapchain */
@@ -1388,6 +1418,10 @@ zink_draw_mesh_tasks(struct pipe_context *pctx, const struct pipe_grid_info *inf
 
    if (BATCH_CHANGED)
       zink_update_descriptor_refs(ctx, false);
+
+   /* mesh draws keep the hardware depth bias; the next zink_draw decides it again */
+   if (zink_set_fs_key_depth_bias(ctx, false))
+      zink_mark_atom_dirty(ctx, ZINK_ATOM_PRIMITIVE);
 
    bool pipeline_changed = false;
    if (need_rp_update || ctx->mesh_dirty || ctx->dirty_mesh_stages || BATCH_CHANGED) {

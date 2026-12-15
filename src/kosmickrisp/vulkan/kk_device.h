@@ -109,6 +109,14 @@ struct kk_device {
       struct util_dynarray free;
    } timestamps;
 
+   /* Indirect command buffers no command buffer holds (struct kk_icb *),
+    * and the kernel that fills them (kk_icb.c) */
+   struct {
+      simple_mtx_t lock;
+      struct util_dynarray free;
+      mtl_compute_pipeline_state *fill;
+   } icbs;
+
    /* Track all heaps the user allocated so we can set them all as resident when
     * recording as required by Metal. */
    struct kk_residency_set residency_set;
@@ -125,6 +133,9 @@ struct kk_device {
    util_once_flag heap_init_once;
 
    bool gpu_capture_active;
+
+   /* Set once the reason of a lost device went to the standard error */
+   uint32_t lost_logged;
 
    struct {
       struct kk_bo *bo;
@@ -165,6 +176,9 @@ kk_device_physical(const struct kk_device *dev)
    return (struct kk_physical_device *)dev->vk.physical;
 }
 
+bool kk_device_capture_label(struct kk_device *dev, const char *name);
+VkResult PRINTFLIKE(2, 3)
+   kk_device_set_lost(struct kk_device *dev, const char *format, ...);
 VkResult kk_device_init_meta(struct kk_device *dev);
 void kk_device_finish_meta(struct kk_device *dev);
 VkResult kk_device_init_lib(struct kk_device *dev);

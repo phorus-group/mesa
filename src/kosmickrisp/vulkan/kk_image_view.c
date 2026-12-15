@@ -204,6 +204,20 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
                mtl_texture_get_gpu_resource_id(
                   view->planes[view_plane].mtl_handle_sampled_residency);
          }
+
+         /* VK_EXT_non_seamless_cube_map samples a face as a 2D array layer
+          * (kk_nir_lower_non_seamless_cube) */
+         if (dev->vk.enabled_features.nonSeamlessCubeMap &&
+             (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+              view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)) {
+            struct kk_view_layout array_layout = view_layout;
+            array_layout.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            view->planes[view_plane].mtl_handle_sampled_cube_array =
+               mtl_new_texture_view_with(mtl_handle, &array_layout, true);
+            view->planes[view_plane].sampled_cube_array_gpu_resource_id =
+               mtl_texture_get_gpu_resource_id(
+                  view->planes[view_plane].mtl_handle_sampled_cube_array);
+         }
       }
 
       if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
@@ -266,10 +280,28 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
          /* Handle mutable formats */
          if (view->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-            view->planes[view_plane].render_is_view = requires_format_change;
-            if (requires_format_change) {
+            bool render_3d = image->vk.image_type == VK_IMAGE_TYPE_3D &&
+                             view->vk.view_type != VK_IMAGE_VIEW_TYPE_3D;
+            view->planes[view_plane].render_depth_plane = render_3d;
+
+            bool render_format_change =
+               requires_format_change &&
+               !util_format_is_depth_or_stencil(plane->layout.format.pipe);
+            view->planes[view_plane].render_is_view = render_format_change;
+            if (render_format_change && render_3d) {
+               struct kk_view_layout layout_3d = view_layout;
+               layout_3d.view_type = VK_IMAGE_VIEW_TYPE_3D;
+               layout_3d.base_array_layer = 0u;
+               layout_3d.array_len = 1u;
+               view->planes[view_plane].mtl_handle_render =
+                  mtl_new_texture_view_with(
+                     image->planes[image_plane].mtl_handle, &layout_3d, false);
+            } else if (render_format_change) {
                view->planes[view_plane].mtl_handle_render =
                   mtl_new_texture_view_with(mtl_handle, &view_layout, false);
+            } else if (render_3d) {
+               view->planes[view_plane].mtl_handle_render =
+                  mtl_retain(image->planes[image_plane].mtl_handle);
             } else /* Subresource indices will be set in attachment descriptor */
                view->planes[view_plane].mtl_handle_render =
                   mtl_retain(mtl_handle);
@@ -295,6 +327,9 @@ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
 
       if (view->planes[plane].mtl_handle_storage_residency)
          mtl_release(view->planes[plane].mtl_handle_storage_residency);
+
+      if (view->planes[plane].mtl_handle_sampled_cube_array)
+         mtl_release(view->planes[plane].mtl_handle_sampled_cube_array);
 
       if (view->planes[plane].mtl_handle_input)
          mtl_release(view->planes[plane].mtl_handle_input);
@@ -353,6 +388,9 @@ kk_image_view_set_label(struct kk_image_view *iview, const char *label)
    for (uint8_t i = 0; i < iview->plane_count; i++) {
       if (iview->planes[i].mtl_handle_sampled)
          mtl_resource_set_label(iview->planes[i].mtl_handle_sampled, label);
+      if (iview->planes[i].mtl_handle_sampled_cube_array)
+         mtl_resource_set_label(iview->planes[i].mtl_handle_sampled_cube_array,
+                                label);
       if (iview->planes[i].mtl_handle_storage)
          mtl_resource_set_label(iview->planes[i].mtl_handle_storage, label);
       if (iview->planes[i].mtl_handle_subres)

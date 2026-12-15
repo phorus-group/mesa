@@ -102,13 +102,15 @@ void mtl_set_depth_stencil_state(mtl_render_encoder *encoder,
 void mtl_set_stencil_references(mtl_render_encoder *encoder, uint32_t front,
                                 uint32_t back);
 
+void mtl_set_blend_color(mtl_render_encoder *encoder, const float color[4]);
+
 void mtl_set_front_face_winding(mtl_render_encoder *encoder,
                                 enum mtl_winding winding);
 
 void mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode);
 
-void mtl_set_triangle_fill_mode(mtl_render_encoder *encoder,
-                                enum mtl_triangle_fill_mode mode);
+/* Rasterizes the edges of triangles as lines, or fills them */
+void mtl_set_triangle_fill_mode(mtl_render_encoder *encoder, bool lines);
 
 void mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
                                     enum mtl_visibility_result_mode mode,
@@ -151,6 +153,12 @@ void mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
                                           uint64_t index_addr,
                                           uint64_t index_buffer_length,
                                           uint64_t addr);
+
+/* Runs the commands of the range an MTLIndirectCommandBufferExecutionRange at
+ * range_addr names */
+void mtl_execute_commands_in_buffer(mtl_render_encoder *encoder,
+                                    mtl_indirect_command_buffer *icb,
+                                    uint64_t range_addr);
 
 void mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
                                  mtl_counter_heap *heap, uint32_t index);

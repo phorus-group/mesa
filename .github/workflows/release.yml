@@ -62,7 +62,7 @@ jobs:
         if: ${{ steps.existing.outputs.present != 'true' }}
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
-          PACKAGES: llvm libclc spirv-llvm-translator spirv-tools meson ninja pkg-config
+          PACKAGES: bison llvm libclc spirv-llvm-translator spirv-tools meson ninja pkg-config
         run: |
           read -r -a packages <<< "$PACKAGES"
           brew install "${packages[@]}"

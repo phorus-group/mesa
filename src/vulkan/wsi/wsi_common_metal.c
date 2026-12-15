@@ -9,6 +9,8 @@
 #include "vk_util.h"
 
 #include "util/cnd_monotonic.h"
+#include "util/log.h"
+#include "util/os_time.h"
 #include "util/timespec.h"
 #include "util/u_vector.h"
 
@@ -339,6 +341,22 @@ struct wsi_metal_image {
    CAMetalDrawable *drawable;
 };
 
+/* The presents of a layer whose presented handler has not run yet. While a
+ * window is covered by another application's window, the compositor can
+ * hold its presents without running their handlers until it is uncovered,
+ * and that is how the swapchain tells. A swapchain created with an
+ * oldSwapchain on the same layer shares this with the one it replaces, since
+ * the old swapchain's held presents are the layer's too. Ref-counted by the
+ * present infos that use it. */
+struct wsi_metal_layer_hold {
+   int ref_count;
+   mtx_t mutex;
+   uint32_t outstanding;
+   /* os_time_get_nano() of the last handler, or of the present that made
+    * outstanding non-zero, whichever came later. Under the mutex. */
+   int64_t last_progress_ns;
+};
+
 struct wsi_metal_present_info {
    /* Present info is ref-counted so that, if a lingering present handler is
     * waiting to execute after the swapchain is freed, we can defer freeing it
@@ -346,9 +364,92 @@ struct wsi_metal_present_info {
    int ref_count;
    mtx_t mutex;
 
+   /* Broadcast whenever a presented handler runs and whenever a drawable
+    * fetch ends, under the mutex. */
    struct u_cnd_monotonic present_id_cond;
    uint64_t present_id;
+
+   /* The layer's held presents, with a reference of this present info. */
+   struct wsi_metal_layer_hold *hold;
+
+   /* The drawable fetch (wsi_metal_layer_fetch_drawable), under the mutex:
+    * set while one runs; set when it ended, with its drawable or NULL, which
+    * the next acquire takes; set when the swapchain is gone, so a fetch that
+    * ends later releases its drawable. A running fetch holds a reference. */
+   bool fetch_running;
+   bool fetch_done;
+   bool abandoned;
+   CAMetalDrawable *fetched;
+   /* The serial dispatch queue the fetches of this swapchain run on. */
+   void *fetch_queue;
+
+   /* The highest refresh rate in Hz of the screen showing the layer, which
+    * paces FIFO presents. The main thread writes it. */
+   uint32_t refresh_rate;
+   /* Set while a refresh rate query is queued on the main thread, so there
+    * is never more than one. */
+   uint32_t refresh_rate_pending;
+   /* Set while that query last found the window minimized or not visible.
+    * The main thread writes it. */
+   uint32_t window_hidden;
+
+   /* Set once a present of the swapchain was shown. The presented handlers
+    * write it. */
+   uint32_t shown_once;
+
+   /* Paced presents in a row that Metal let go without showing them
+    * (presentedTime 0). The presented handlers write it. Handlers that run
+    * at the same time can apply a reset and an increment in either order,
+    * which moves the start of the CPU hold by one frame at most. */
+   uint32_t undisplayed_run;
 };
+
+/* Paced presents in a row that come back not shown before the swapchain
+ * paces its presents on the CPU (wsi_metal_swapchain_hold_unshown). A window
+ * that has just come on screen leaves its first few drawables unshown, and
+ * one that is being covered a few more, so the run has to be longer than
+ * those. At 120 Hz a window that shows nothing reaches it in about 130 ms. */
+#define WSI_METAL_UNDISPLAYED_LIMIT 16
+
+/* How long a present wait waits for the compositor to show a present once
+ * its GPU work is done, while the window is not known to show nothing. A
+ * shown present is on screen within a few refreshes; one the compositor
+ * holds (in a window covered by another application's, its handler runs
+ * only when the window is uncovered) must not stall the application. */
+#define WSI_METAL_PRESENT_WAIT_BOUND_NS (500ull * 1000 * 1000)
+
+/* A window shows nothing once this many paced presents in a row came back
+ * unshown (undisplayed_run). A shown window's paced presents come back
+ * shown, apart from a stray one; those of a window that is being covered,
+ * hidden or minimized come back unshown from then on. IMMEDIATE presents
+ * do not count: an application faster than the screen has most of them
+ * replaced before they are shown. A window that has just come on screen
+ * leaves its first few presents unshown too, so until the swapchain has
+ * shown one, the run has to reach WSI_METAL_UNDISPLAYED_LIMIT. */
+#define WSI_METAL_UNSHOWN_STREAK 2
+
+/* A window also shows nothing while its oldest held present has had no
+ * presented handler for this many frame periods, and at least
+ * WSI_METAL_HANDLER_STALL_MIN_NS, with its GPU work done: a shown present
+ * runs its handler within a few refreshes. */
+#define WSI_METAL_HANDLER_STALL_FRAMES 4
+#define WSI_METAL_HANDLER_STALL_MIN_NS (100ll * 1000 * 1000)
+
+/* How many frame periods acquire waits for nextDrawable before it gives a
+ * window that shows nothing an image without a drawable. nextDrawable of a
+ * shown window returns within a refresh or two. A wait this long also has
+ * the main thread look at the window again, which is how a minimized or
+ * hidden window is noticed between the queries every
+ * WSI_METAL_REFRESH_RATE_PRESENTS presents. */
+#define WSI_METAL_FETCH_WAIT_FRAMES 4
+
+/* The refresh rate FIFO presents are paced at until the main thread has
+ * looked at the screen, and when no screen reports one. */
+#define WSI_METAL_DEFAULT_REFRESH_RATE 60
+
+/* The screen is looked at again once per this many presents, which is how a
+ * window moved onto a screen with another refresh rate is noticed. */
+#define WSI_METAL_REFRESH_RATE_PRESENTS 32
 
 struct wsi_metal_swapchain {
    struct wsi_swapchain base;
@@ -356,12 +457,25 @@ struct wsi_metal_swapchain {
    VkExtent2D extent;
    VkFormat vk_format;
 
-   VkIcdSurfaceMetal *surface;
+   /* The layer of the surface, with a reference of the swapchain's own so
+    * that it outlives the surface if the swapchain is destroyed last. */
+   const CAMetalLayer *layer;
 
    struct wsi_metal_layer_blit_context *blit_context;
    struct wsi_metal_present_info *present_info;
+   uint32_t presents_since_refresh_rate;
+
+   /* When the CPU hold last let a paced present go, in os_time_get_nano()
+    * time, or 0 before the first hold. */
+   int64_t unshown_release_ns;
+
+   /* The swap interval of the present being queued, from
+    * VkPresentIntervalsInfoMESA, at least 1. */
+   uint32_t present_interval;
 
    uint32_t current_image_index;
+   /* The image of the newest present, UINT32_MAX before the first. */
+   uint32_t last_presented_index;
 
    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
    bool opaque_composition;
@@ -371,8 +485,47 @@ struct wsi_metal_swapchain {
 VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
                                VK_OBJECT_TYPE_SWAPCHAIN_KHR)
 
+static void
+wsi_metal_release_layer_hold(struct wsi_metal_layer_hold *hold)
+{
+   int ref_count = p_atomic_dec_return(&hold->ref_count);
+   assert(ref_count >= 0);
+
+   if (ref_count)
+      return;
+
+   mtx_destroy(&hold->mutex);
+   vk_free(vk_default_allocator(), hold);
+}
+
+/* A new hold count, or a reference to shared when it is not NULL. */
+static struct wsi_metal_layer_hold *
+wsi_metal_get_layer_hold(struct wsi_metal_layer_hold *shared)
+{
+   if (shared) {
+      p_atomic_inc(&shared->ref_count);
+      return shared;
+   }
+
+   /* Freed from a presented handler, so on the default allocator, as the
+    * present info is. */
+   struct wsi_metal_layer_hold *hold =
+      vk_zalloc(vk_default_allocator(), sizeof(*hold), alignof(*hold),
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (hold == NULL)
+      return NULL;
+
+   if (mtx_init(&hold->mutex, mtx_plain) != thrd_success) {
+      vk_free(vk_default_allocator(), hold);
+      return NULL;
+   }
+
+   hold->ref_count = 1;
+   return hold;
+}
+
 static struct wsi_metal_present_info *
-wsi_metal_create_present_info()
+wsi_metal_create_present_info(struct wsi_metal_layer_hold *shared_hold)
 {
    /* Per spec, we cannot use user-provided allocator callbacks from a thread.
     * Since we may free from a lingering present handler, we need to use the
@@ -399,7 +552,25 @@ wsi_metal_create_present_info()
       return NULL;
    }
 
+   info->hold = wsi_metal_get_layer_hold(shared_hold);
+   if (info->hold == NULL) {
+      u_cnd_monotonic_destroy(&info->present_id_cond);
+      mtx_destroy(&info->mutex);
+      vk_free(allocator, info);
+      return NULL;
+   }
+
+   info->fetch_queue = wsi_metal_create_fetch_queue();
+   if (info->fetch_queue == NULL) {
+      wsi_metal_release_layer_hold(info->hold);
+      u_cnd_monotonic_destroy(&info->present_id_cond);
+      mtx_destroy(&info->mutex);
+      vk_free(allocator, info);
+      return NULL;
+   }
+
    info->ref_count = 1;
+   info->refresh_rate = WSI_METAL_DEFAULT_REFRESH_RATE;
    return info;
 }
 
@@ -412,6 +583,10 @@ wsi_metal_release_present_info(struct wsi_metal_present_info *info)
    if (ref_count)
       return;
 
+   if (info->fetched)
+      wsi_metal_release_drawable(info->fetched);
+   wsi_metal_release_fetch_queue(info->fetch_queue);
+   wsi_metal_release_layer_hold(info->hold);
    mtx_destroy(&info->mutex);
    u_cnd_monotonic_destroy(&info->present_id_cond);
 
@@ -478,6 +653,15 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       };
       wsi->BeginCommandBuffer(image->blit.cmd_buffers[i], &begin_info);
+
+      /* An image acquired without a drawable is presented to nothing, and
+       * the present still submits this command buffer. */
+      if (!metal_image->drawable) {
+         result = wsi->EndCommandBuffer(image->blit.cmd_buffers[i]);
+         continue;
+      }
+
+      wsi->metal.encode_drawable_present(image->blit.cmd_buffers[i], metal_image->drawable);
 
       VkImageMemoryBarrier img_mem_barriers[] = {
          {
@@ -580,11 +764,101 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
                               img_mem_barrier_count, img_mem_barriers);
 
       result = wsi->EndCommandBuffer(image->blit.cmd_buffers[i]);
-
-      wsi->metal.encode_drawable_present(image->blit.cmd_buffers[i], metal_image->drawable);
    }
 
    return result;
+}
+
+static double
+wsi_metal_swapchain_min_present_duration(const struct wsi_metal_swapchain *chain);
+static void
+wsi_metal_swapchain_query_refresh_rate(struct wsi_metal_swapchain *chain);
+
+/* The time a paced present stays on screen at least, or one refresh period
+ * of the screen for a present that is not paced, in ns. A present wait on
+ * another thread may read the present mode and interval while a present
+ * changes them; it then bounds its wait by the old or the new period, which
+ * both are right for one present or the other. */
+static uint64_t
+wsi_metal_swapchain_frame_period_ns(const struct wsi_metal_swapchain *chain)
+{
+   const double refresh_period =
+      1.0 / p_atomic_read(&chain->present_info->refresh_rate);
+   return MAX2(wsi_metal_swapchain_min_present_duration(chain),
+               refresh_period) * 1e9;
+}
+
+/* Whether the window is known to show nothing: the main thread last found
+ * it minimized or not visible, its last paced presents came back unshown,
+ * or its oldest held present has had no presented handler for much longer
+ * than a shown one takes. A hidden, minimized or covered window and a locked
+ * screen show nothing; a visible window does not, so this never holds for
+ * one. A minimized window needs the first rule: the compositor can report
+ * its presents shown, for the Dock's tile, and still keep its drawables for
+ * a second at a time.
+ *
+ * While the GPU still works on the newest present, the drawables are the
+ * GPU's and not the compositor's, and a present has no handler before its
+ * GPU work is done either, so a window with slow GPU frames must not count
+ * as one that shows nothing. gpu_fence, when not VK_NULL_HANDLE, is the
+ * fence of the newest present's GPU work; while it is unsignaled only a
+ * window the main thread found minimized or hidden shows nothing, and the
+ * stall of the handlers counts from the last time the GPU was seen busy. */
+static bool
+wsi_metal_swapchain_shows_nothing(const struct wsi_metal_swapchain *chain,
+                                  VkFence gpu_fence)
+{
+   struct wsi_metal_present_info *present_info = chain->present_info;
+   struct wsi_metal_layer_hold *hold = present_info->hold;
+
+   if (p_atomic_read(&present_info->window_hidden))
+      return true;
+
+   if (gpu_fence != VK_NULL_HANDLE &&
+       chain->base.wsi->GetFenceStatus(chain->base.device, gpu_fence) == VK_NOT_READY) {
+      const int64_t now = os_time_get_nano();
+      mtx_lock(&hold->mutex);
+      hold->last_progress_ns = MAX2(hold->last_progress_ns, now);
+      mtx_unlock(&hold->mutex);
+      return false;
+   }
+
+   const uint32_t streak = p_atomic_read(&present_info->shown_once) ?
+      WSI_METAL_UNSHOWN_STREAK : WSI_METAL_UNDISPLAYED_LIMIT;
+   if (p_atomic_read(&present_info->undisplayed_run) >= streak)
+      return true;
+
+   const int64_t stall_ns =
+      MAX2((int64_t)(WSI_METAL_HANDLER_STALL_FRAMES *
+                     wsi_metal_swapchain_frame_period_ns(chain)),
+           WSI_METAL_HANDLER_STALL_MIN_NS);
+   mtx_lock(&hold->mutex);
+   const bool stalled = hold->outstanding &&
+                        os_time_get_nano() - hold->last_progress_ns > stall_ns;
+   mtx_unlock(&hold->mutex);
+   return stalled;
+}
+
+/* Ends a drawable fetch: hands the drawable, or NULL when nextDrawable timed
+ * out, to the next acquire, or releases it when the swapchain is gone. */
+static void
+wsi_metal_fetch_complete(void *present_info_ptr, CAMetalDrawable *drawable)
+{
+   struct wsi_metal_present_info *present_info = present_info_ptr;
+
+   mtx_lock(&present_info->mutex);
+   present_info->fetch_running = false;
+   if (present_info->abandoned) {
+      if (drawable)
+         wsi_metal_release_drawable(drawable);
+   } else {
+      present_info->fetch_done = true;
+      present_info->fetched = drawable;
+   }
+   u_cnd_monotonic_broadcast(&present_info->present_id_cond);
+   mtx_unlock(&present_info->mutex);
+
+   wsi_metal_release_present_info(present_info);
 }
 
 static VkResult
@@ -594,38 +868,95 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_metal_swapchain *chain =
       (struct wsi_metal_swapchain *)wsi_chain;
-   struct timespec start_time, end_time;
-   struct timespec rel_timeout;
+   struct wsi_metal_present_info *present_info = chain->present_info;
+   const uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);
+   const uint64_t start = os_time_get_nano();
+   const uint64_t period = wsi_metal_swapchain_frame_period_ns(chain);
+   VkResult result = VK_SUCCESS;
+   CAMetalDrawable *drawable = NULL;
 
-   timespec_from_nsec(&rel_timeout, info->timeout);
+   /* nextDrawable blocks until the compositor gives a drawable back, for up
+    * to one second, and then returns nil. A window that shows nothing may
+    * not get one back for that long: the compositor can keep the drawables
+    * of a covered or minimized window although their presents came back
+    * unshown. So nextDrawable runs on another thread, and acquire waits for
+    * it in steps of one frame period. Once it has waited
+    * WSI_METAL_FETCH_WAIT_FRAMES periods and the window shows nothing, the
+    * application gets an image without a drawable, whose present shows
+    * nothing; the frame is dropped, as the compositor drops the frames of
+    * such a window anyway. The fetch goes on, and a later acquire takes its
+    * drawable. A window that shows its frames always waits for its
+    * drawable. */
+   /* The GPU work of the newest present; the queue runs in order, so all
+    * older work is done once it is. While it runs, the GPU holds the
+    * presents, and a window with slow GPU frames is not one that shows
+    * nothing. */
+   const VkFence gpu_fence = chain->last_presented_index < chain->base.image_count ?
+      chain->base.fences[chain->last_presented_index] : VK_NULL_HANDLE;
 
-   clock_gettime(CLOCK_MONOTONIC, &start_time);
-   timespec_add(&end_time, &rel_timeout, &start_time);
-
-   while (1) {
-      /* Try to acquire an drawable. Unfortunately we might block for up to 1 second. */
-      CAMetalDrawable *drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
-      if (drawable) {
-         uint32_t i = (chain->current_image_index++) % chain->base.image_count;
-         struct wsi_metal_image *image = &chain->images[i];
-         *image_index = i;
-         image->drawable = drawable;
-         if (!wsi_chain->wsi->sw) {
-            chain->base.wsi->metal.bind_drawable_to_vkimage(image->base.blit.image,
-                                                            image->drawable);
-            /* Since present images will only be backed by MTLTextures after acquisition,
-             * we need to re-record the command buffer so it uses the new drawable. */
-            wsi_cmd_blit_image_to_image(wsi_chain, &wsi_chain->image_info, &image->base);
+   mtx_lock(&present_info->mutex);
+   if (!present_info->fetch_done && !present_info->fetch_running) {
+      present_info->fetch_running = true;
+      wsi_metal_retain_present_info(present_info);
+      wsi_metal_layer_fetch_drawable(present_info->fetch_queue, chain->layer,
+                                     wsi_metal_fetch_complete, present_info);
+   }
+   bool window_queried = false;
+   while (!present_info->fetch_done) {
+      const uint64_t now = os_time_get_nano();
+      if (now >= abs_timeout) {
+         result = info->timeout ? VK_TIMEOUT : VK_NOT_READY;
+         break;
+      }
+      if (now - start >= WSI_METAL_FETCH_WAIT_FRAMES * period) {
+         /* Has the main thread look at the window, without waiting for
+          * the answer: the next steps of the wait, and the next acquire,
+          * see it. It goes out before the check below, so a window still
+          * marked hidden from before it was restored is looked at again
+          * rather than only at the next query every
+          * WSI_METAL_REFRESH_RATE_PRESENTS presents. Only a slow fetch
+          * does this, so a window that gets its drawables in time costs
+          * no round trip to the main thread. */
+         if (!window_queried) {
+            window_queried = true;
+            wsi_metal_swapchain_query_refresh_rate(chain);
          }
-         return VK_SUCCESS;
+         if (wsi_metal_swapchain_shows_nothing(chain, gpu_fence))
+            break;
       }
 
-      /* Check for timeout. */
-      struct timespec current_time;
-      clock_gettime(CLOCK_MONOTONIC, &current_time);
-      if (timespec_after(&current_time, &end_time))
-         return VK_NOT_READY;
+      struct timespec until;
+      timespec_from_nsec(&until, MIN2(now + period, abs_timeout));
+      int ret = u_cnd_monotonic_timedwait(&present_info->present_id_cond,
+                                          &present_info->mutex, &until);
+      if (ret != thrd_success && ret != thrd_timedout) {
+         result = VK_ERROR_DEVICE_LOST;
+         break;
+      }
    }
+   if (result == VK_SUCCESS && present_info->fetch_done) {
+      drawable = present_info->fetched;
+      present_info->fetched = NULL;
+      present_info->fetch_done = false;
+   }
+   mtx_unlock(&present_info->mutex);
+
+   if (result != VK_SUCCESS)
+      return result;
+
+   uint32_t i = (chain->current_image_index++) % chain->base.image_count;
+   struct wsi_metal_image *image = &chain->images[i];
+   *image_index = i;
+   image->drawable = drawable;
+   if (!wsi_chain->wsi->sw) {
+      if (drawable)
+         chain->base.wsi->metal.bind_drawable_to_vkimage(image->base.blit.image,
+                                                         image->drawable);
+      /* Since present images will only be backed by MTLTextures after acquisition,
+       * we need to re-record the command buffer so it uses the new drawable. */
+      wsi_cmd_blit_image_to_image(wsi_chain, &wsi_chain->image_info, &image->base);
+   }
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -666,23 +997,148 @@ wsi_metal_swapchain_set_present_mode(struct wsi_swapchain *wsi_chain,
                                      VkPresentModeKHR mode)
 {
    struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
-   const bool immediate_mode = mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
-   wsi_metal_layer_set_immediate(chain->surface->pLayer, immediate_mode);
+   chain->base.present_mode = mode;
 }
 
 static void
-wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
+wsi_metal_swapchain_set_present_interval(struct wsi_swapchain *wsi_chain,
+                                         uint32_t interval)
+{
+   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
+   chain->present_interval = MAX2(interval, 1);
+}
+
+static void
+wsi_metal_refresh_rate_complete(void *present_info_ptr, uint32_t refresh_rate,
+                                bool window_hidden)
 {
    struct wsi_metal_present_info *present_info = present_info_ptr;
 
-   mtx_lock(&present_info->mutex);
-   if (present_id > present_info->present_id) {
-      present_info->present_id = present_id;
-      u_cnd_monotonic_broadcast(&present_info->present_id_cond);
-   }
-   mtx_unlock(&present_info->mutex);
+   /* Without a screen to ask, the rate in use stays. */
+   if (refresh_rate)
+      p_atomic_set(&present_info->refresh_rate, refresh_rate);
+   /* No broadcast: this can run inside an acquire on the main thread, which
+    * holds the mutex, and an acquire that waits looks again every frame
+    * period anyway. */
+   p_atomic_set(&present_info->window_hidden, window_hidden);
+   p_atomic_set(&present_info->refresh_rate_pending, 0);
 
    wsi_metal_release_present_info(present_info);
+}
+
+static void
+wsi_metal_swapchain_query_refresh_rate(struct wsi_metal_swapchain *chain)
+{
+   struct wsi_metal_present_info *present_info = chain->present_info;
+
+   if (p_atomic_cmpxchg(&present_info->refresh_rate_pending, 0, 1) != 0)
+      return;
+
+   chain->presents_since_refresh_rate = 0;
+   wsi_metal_retain_present_info(present_info);
+   wsi_metal_layer_query_refresh_rate(chain->layer,
+                                      wsi_metal_refresh_rate_complete,
+                                      present_info);
+}
+
+/* How long after the previous frame was shown this present may be shown, in
+ * seconds. Display sync is off, so this is what keeps FIFO presents to one
+ * per refresh of the screen, or to one per swap interval of refreshes when
+ * the present carries a VkPresentIntervalsInfoMESA. On a variable refresh
+ * rate screen it caps the rate at the screen's maximum divided by the
+ * interval and, when the layer goes straight to the display, lets the
+ * screen follow anything slower. The other FIFO variants are paced the same
+ * way, should the surface ever offer them; the other modes present as soon
+ * as they can. */
+static double
+wsi_metal_swapchain_min_present_duration(const struct wsi_metal_swapchain *chain)
+{
+   switch (chain->base.present_mode) {
+   case VK_PRESENT_MODE_FIFO_KHR:
+   case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
+   case VK_PRESENT_MODE_FIFO_LATEST_READY_KHR:
+      return (double)chain->present_interval /
+             p_atomic_read(&chain->present_info->refresh_rate);
+   default:
+      return 0.0;
+   }
+}
+
+/* Records the end of a present: shown at presented_time, let go unshown (0),
+ * or released by Metal without a word (-1). A paced present that was not
+ * shown extends the run of undisplayed ones, a shown one ends it. held says
+ * the present was counted in outstanding; present_id is 0 for a present
+ * nobody waits for. */
+static void
+wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+                                uint64_t present_id, bool paced,
+                                double presented_time, bool held)
+{
+   if (presented_time > 0.0 && !p_atomic_read(&present_info->shown_once))
+      p_atomic_set(&present_info->shown_once, 1);
+
+   /* Only paced presents count for the run: an IMMEDIATE application that
+    * renders faster than the screen has most of its frames replaced before
+    * they are shown, although its window is visible. */
+   if (paced && presented_time > 0.0)
+      p_atomic_set(&present_info->undisplayed_run, 0);
+   else if (paced && presented_time == 0.0)
+      p_atomic_inc(&present_info->undisplayed_run);
+
+   if (held) {
+      struct wsi_metal_layer_hold *hold = present_info->hold;
+      mtx_lock(&hold->mutex);
+      assert(hold->outstanding > 0);
+      hold->outstanding--;
+      hold->last_progress_ns = os_time_get_nano();
+      mtx_unlock(&hold->mutex);
+   }
+
+   mtx_lock(&present_info->mutex);
+   if (present_id > present_info->present_id)
+      present_info->present_id = present_id;
+   u_cnd_monotonic_broadcast(&present_info->present_id_cond);
+   mtx_unlock(&present_info->mutex);
+}
+
+/* The presented handler of a present, which holds a reference to the
+ * present info. */
+static void
+wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id,
+                           bool paced, double presented_time)
+{
+   struct wsi_metal_present_info *present_info = present_info_ptr;
+
+   wsi_metal_present_info_complete(present_info, present_id, paced,
+                                   presented_time, true);
+   wsi_metal_release_present_info(present_info);
+}
+
+/* Holds a paced present on the CPU while the window shows nothing.
+ *
+ * presentAfterMinimumDuration: counts the duration from when the previous
+ * drawable of the layer was shown. While the layer shows nothing (a hidden,
+ * minimized or covered window, or a locked screen), every present comes back
+ * at once with presentedTime 0 and the duration has nothing to count from,
+ * so FIFO would run as fast as the application renders. After
+ * WSI_METAL_UNDISPLAYED_LIMIT such presents in a row, each paced present
+ * waits here until one duration after the previous one this hold let go, or
+ * goes at once if it comes later than that, until a present is shown again.
+ * A late wake-up (timer coalescing in a background process) lets the
+ * presents that queued up meanwhile go at once, so the rate holds on
+ * average. */
+static void
+wsi_metal_swapchain_hold_unshown(struct wsi_metal_swapchain *chain,
+                                 double min_duration)
+{
+   const int64_t now = os_time_get_nano();
+   int64_t at = now;
+
+   if (chain->unshown_release_ns)
+      at = MAX2(chain->unshown_release_ns + (int64_t)(min_duration * 1e9), now);
+   if (at > now)
+      os_time_nanosleep_until(at);
+   chain->unshown_release_ns = at;
 }
 
 static VkResult
@@ -697,27 +1153,56 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    assert(image_index < chain->base.image_count);
 
    struct wsi_metal_image *image = &chain->images[image_index];
+   /* Acquire checks the fence of this image's GPU work, which the common
+    * code submitted before this call. */
+   chain->last_presented_index = image_index;
 
-   if (present_id && wsi_chain->present_wait_enabled) {
-      wsi_metal_retain_present_info(chain->present_info);
+   if (++chain->presents_since_refresh_rate >= WSI_METAL_REFRESH_RATE_PRESENTS)
+      wsi_metal_swapchain_query_refresh_rate(chain);
+   const double min_duration = wsi_metal_swapchain_min_present_duration(chain);
+   const bool paced = min_duration > 0.0;
+
+   if (!wsi_chain->present_wait_enabled)
+      present_id = 0;
+
+   if (image->drawable) {
+      /* Every present gets a handler: it says whether the present was shown,
+       * and a window whose handlers stop coming shows nothing. */
+      struct wsi_metal_present_info *present_info = chain->present_info;
+      mtx_lock(&present_info->hold->mutex);
+      if (!present_info->hold->outstanding++)
+         present_info->hold->last_progress_ns = os_time_get_nano();
+      mtx_unlock(&present_info->hold->mutex);
+      wsi_metal_retain_present_info(present_info);
       wsi_metal_layer_add_presented_handler(
-         image->drawable, wsi_metal_present_complete, chain->present_info,
-         present_id);
+         image->drawable, wsi_metal_present_complete, present_info,
+         present_id, paced);
+   } else {
+      /* Acquired without a drawable: the frame is not shown. */
+      wsi_metal_present_info_complete(chain->present_info, present_id, paced,
+                                      0.0, false);
    }
 
-   if (wsi_chain->wsi->sw) {
+   if (paced &&
+       p_atomic_read(&chain->present_info->undisplayed_run) >=
+          WSI_METAL_UNDISPLAYED_LIMIT)
+      wsi_metal_swapchain_hold_unshown(chain, min_duration);
+
+   if (!image->drawable) {
+      /* Nothing to present. */
+   } else if (wsi_chain->wsi->sw) {
       wsi_metal_layer_blit_and_present(chain->blit_context,
          &image->drawable,
          image->base.cpu_map,
          chain->extent.width, chain->extent.height,
-         image->base.row_pitches[0]);
+         image->base.row_pitches[0], min_duration);
    } else {
       /* Blit is already recorded, just present now */
-      wsi_metal_layer_present(&image->drawable);
+      wsi_metal_layer_present(&image->drawable, min_duration);
    }
 
    uint32_t width = 0u, height = 0u;
-   wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
+   wsi_metal_layer_size(chain->layer, &width, &height);
    bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
    return is_optimal ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
 }
@@ -730,7 +1215,6 @@ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
    struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
    struct wsi_metal_present_info *present_info = chain->present_info;
 
-   struct timespec abs_timespec;
    uint64_t abs_timeout = 0;
 
    if (timeout != 0)
@@ -743,23 +1227,43 @@ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
    if (result != VK_SUCCESS)
       return result;
 
-   timespec_from_nsec(&abs_timespec, abs_timeout);
+   /* The GPU work is done, and what is left is the compositor's part. It
+    * may never come while the window shows nothing: the compositor then can
+    * hold the presents of a covered window without showing them or running
+    * their handlers until the window is uncovered, for seconds if need be.
+    * So the wait for it is bounded, and when the bound passes the present
+    * counts as complete, as an unshown frame. The wait checks every frame
+    * period whether the window shows nothing, and ends at the first check
+    * that finds it so, and after WSI_METAL_PRESENT_WAIT_BOUND_NS anyway. A
+    * timeout of the application's own that ends first returns VK_TIMEOUT. */
+   const uint64_t start = os_time_get_nano();
+   const uint64_t period = wsi_metal_swapchain_frame_period_ns(chain);
 
    mtx_lock(&present_info->mutex);
    while (present_info->present_id < waitValue) {
-      int ret = u_cnd_monotonic_timedwait(&present_info->present_id_cond,
-                                          &present_info->mutex,
-                                          &abs_timespec);
-      if (ret == thrd_timedout) {
+      const uint64_t now = os_time_get_nano();
+      if (timeout != 0 &&
+          (now - start >= WSI_METAL_PRESENT_WAIT_BOUND_NS ||
+           (now - start >= period &&
+            wsi_metal_swapchain_shows_nothing(chain, VK_NULL_HANDLE)))) {
+         present_info->present_id = waitValue;
+         u_cnd_monotonic_broadcast(&present_info->present_id_cond);
+         break;
+      }
+      if (now >= abs_timeout) {
          result = VK_TIMEOUT;
          break;
       }
-      if (ret != thrd_success) {
+
+      struct timespec until;
+      timespec_from_nsec(&until, MIN2(now + period, abs_timeout));
+      int ret = u_cnd_monotonic_timedwait(&present_info->present_id_cond,
+                                          &present_info->mutex, &until);
+      if (ret != thrd_success && ret != thrd_timedout) {
          result = VK_ERROR_DEVICE_LOST;
          break;
       }
    }
-
    mtx_unlock(&present_info->mutex);
    return result;
 }
@@ -770,7 +1274,7 @@ wsi_metal_swapchain_set_hdr_metadata(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_metal_swapchain *chain =
       (struct wsi_metal_swapchain *)wsi_chain;
-   wsi_metal_layer_set_hdr_metadata(chain->surface->pLayer, pMetadata);
+   wsi_metal_layer_set_hdr_metadata(chain->layer, pMetadata);
 }
 
 static void
@@ -838,12 +1342,64 @@ wsi_metal_create_image(const struct wsi_metal_swapchain *metal_chain,
    return result;
 }
 
+/* Waits for the GPU work of the swapchain's presents, which signals the
+ * per-image fences. A present returns once its blit is committed, and a
+ * committed Metal 4 command buffer keeps nothing it uses alive: the blit
+ * command buffers, their pool, the swapchain images and the blit images bound
+ * to the drawables' textures are all freed with the swapchain. A blit to a
+ * window that was just ordered out is still waiting on the GPU for its
+ * drawable when an application destroys the swapchain right after the
+ * present, and freeing what the blit uses then makes the command queue fail
+ * with a timeout.
+ *
+ * The wait is bounded because a fence can stay unsignaled for good: the
+ * present resets or creates it before its submissions, and when one of those
+ * fails without losing the device (out of memory), nothing will signal it,
+ * and the application, which got the error from vkQueuePresentKHR, destroys
+ * the swapchain. A blit that Metal ends with a timeout does not need the
+ * bound: on KosmicKrisp the commit's feedback handler marks the device lost,
+ * and the fence wait returns within 100 ms of that, signaled or not. So the
+ * bound only has to outlast GPU work that is still running and the time Metal
+ * takes to report a timeout. Metal does not document that watchdog; 10 s is a
+ * choice above it. */
+#define WSI_METAL_DESTROY_WAIT_NS (10ull * 1000 * 1000 * 1000)
+
+static void
+wsi_metal_swapchain_wait_for_presents(struct wsi_metal_swapchain *chain)
+{
+   const struct wsi_device *wsi = chain->base.wsi;
+   uint32_t count = 0;
+
+   /* Not allocated yet when the swapchain's creation fails. */
+   if (!chain->base.fences)
+      return;
+
+   STACK_ARRAY(VkFence, fences, chain->base.image_count);
+   for (uint32_t i = 0; i < chain->base.image_count; i++) {
+      if (chain->base.fences[i] != VK_NULL_HANDLE)
+         fences[count++] = chain->base.fences[i];
+   }
+
+   /* A lost device returns at once, and there is nothing left to wait for.
+    * Past the bound the destroy frees under whatever still waits, so a fault
+    * that follows needs this line to be traced back to it. */
+   if (count &&
+       wsi->WaitForFences(chain->base.device, count, fences, true,
+                          WSI_METAL_DESTROY_WAIT_NS) == VK_TIMEOUT)
+      mesa_logw("wsi/metal: destroying a swapchain whose presents are not "
+                "done after %llu s; freeing it anyway",
+                WSI_METAL_DESTROY_WAIT_NS / 1000000000ull);
+   STACK_ARRAY_FINISH(fences);
+}
+
 static VkResult
 wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
                                const VkAllocationCallbacks *pAllocator)
 {
    struct wsi_metal_swapchain *chain =
       (struct wsi_metal_swapchain *)wsi_chain;
+
+   wsi_metal_swapchain_wait_for_presents(chain);
 
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
       struct wsi_metal_image *image = &chain->images[i];
@@ -859,13 +1415,19 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    if (chain->base.wsi->sw)
       wsi_destroy_metal_layer_blit_context(chain->blit_context);
 
-   wsi_metal_release_present_info(chain->present_info);
-
-   if (chain->base.wsi->metal.get_mtl4_command_queue) {
-      void *mtl4_queue = chain->base.wsi->metal.get_mtl4_command_queue(chain->base.device);
-      if (mtl4_queue)
-         wsi_metal_layer_remove_queue_resident(chain->surface->pLayer, mtl4_queue);
+   /* A drawable fetched for an acquire that never came goes back, and one
+    * still being fetched goes back when the fetch ends. */
+   struct wsi_metal_present_info *present_info = chain->present_info;
+   mtx_lock(&present_info->mutex);
+   present_info->abandoned = true;
+   if (present_info->fetched) {
+      wsi_metal_release_drawable(present_info->fetched);
+      present_info->fetched = NULL;
    }
+   mtx_unlock(&present_info->mutex);
+   wsi_metal_release_present_info(present_info);
+
+   wsi_metal_layer_release(chain->layer);
 
    wsi_swapchain_finish(&chain->base);
 
@@ -890,8 +1452,6 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    const int num_images = pCreateInfo->minImageCount;
    const bool opaque_composition =
       pCreateInfo->compositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-   const bool immediate_mode =
-      pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;
 
    /* Non-software implementations need to work around a Metal bug
     * when presenting through Metal4. This is accomplished through
@@ -905,7 +1465,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
       pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
       num_images, pCreateInfo->imageFormat, pCreateInfo->imageColorSpace,
-      layer_opaque, immediate_mode, framebuffer_only);
+      layer_opaque, framebuffer_only);
    if (result != VK_SUCCESS)
       return result;
 
@@ -939,6 +1499,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.acquire_next_image = wsi_metal_swapchain_acquire_next_image;
    chain->base.release_images = wsi_metal_swapchain_release_images;
    chain->base.set_present_mode = wsi_metal_swapchain_set_present_mode;
+   chain->base.set_present_interval = wsi_metal_swapchain_set_present_interval;
    chain->base.queue_present = wsi_metal_swapchain_queue_present;
    chain->base.wait_for_present = wsi_metal_swapchain_wait_for_present;
    chain->base.wait_for_present2 = wsi_metal_swapchain_wait_for_present;
@@ -947,21 +1508,56 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.image_count = num_images;
    chain->extent = pCreateInfo->imageExtent;
    chain->vk_format = pCreateInfo->imageFormat;
-   chain->surface = metal_surface;
+   chain->layer = wsi_metal_layer_retain(metal_surface->pLayer);
    chain->current_image_index = 0;
+   chain->last_presented_index = UINT32_MAX;
    chain->opaque_composition = opaque_composition;
+   chain->present_interval = 1;
 
-   chain->present_info = wsi_metal_create_present_info();
+   /* The swapchain this one replaces on the same layer may still have
+    * drawables of the layer held by the compositor; both count them in one
+    * place. */
+   struct wsi_metal_layer_hold *shared_hold = NULL;
+   if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(wsi_metal_swapchain, old_chain, pCreateInfo->oldSwapchain);
+      if (old_chain->layer == chain->layer) {
+         shared_hold = old_chain->present_info->hold;
+
+         /* A drawable the retired swapchain fetched for an acquire that has
+          * not come goes back to the layer, which would otherwise have one
+          * fewer for the new swapchain until the old one is destroyed. An
+          * acquire on the retired swapchain still fetches anew. */
+         struct wsi_metal_present_info *old_info = old_chain->present_info;
+         mtx_lock(&old_info->mutex);
+         if (old_info->fetch_done) {
+            if (old_info->fetched)
+               wsi_metal_release_drawable(old_info->fetched);
+            old_info->fetched = NULL;
+            old_info->fetch_done = false;
+         }
+         mtx_unlock(&old_info->mutex);
+      }
+   }
+
+   chain->present_info = wsi_metal_create_present_info(shared_hold);
    if (chain->present_info == NULL) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_present_info;
    }
 
-   if (wsi_device->metal.get_mtl4_command_queue) {
-      void *mtl4_queue = wsi_device->metal.get_mtl4_command_queue(chain->base.device);
-      if (mtl4_queue)
-         wsi_metal_layer_make_queue_resident(metal_surface->pLayer, mtl4_queue);
+   /* A swapchain recreated for a resize keeps presenting at the rate of the
+    * one it replaces while the main thread looks at the screen again, and
+    * knows what that one knew of its window. */
+   if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(wsi_metal_swapchain, old_chain, pCreateInfo->oldSwapchain);
+      chain->present_info->refresh_rate =
+         p_atomic_read(&old_chain->present_info->refresh_rate);
+      chain->present_info->shown_once =
+         p_atomic_read(&old_chain->present_info->shown_once);
+      chain->present_info->window_hidden =
+         p_atomic_read(&old_chain->present_info->window_hidden);
    }
+   wsi_metal_swapchain_query_refresh_rate(chain);
 
    uint32_t created_image_count = 0;
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
@@ -988,6 +1584,7 @@ fail_init_images:
    wsi_metal_release_present_info(chain->present_info);
 
 fail_present_info:
+   wsi_metal_layer_release(chain->layer);
    wsi_swapchain_finish(&chain->base);
 
 fail_chain_alloc:
@@ -1060,12 +1657,23 @@ wsi_CreateMetalSurfaceEXT(
    if (surface == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
+   assert(pCreateInfo->pLayer);
    surface->base.platform = VK_ICD_WSI_PLATFORM_METAL;
-   surface->pLayer = pCreateInfo->pLayer;
-   assert(surface->pLayer);
+   surface->pLayer = wsi_metal_layer_retain(pCreateInfo->pLayer);
 
    *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
    return VK_SUCCESS;
+}
+
+void
+wsi_metal_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
+                          const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(vk_instance, instance, _instance);
+   VkIcdSurfaceMetal *surface = (VkIcdSurfaceMetal *)icd_surface;
+
+   wsi_metal_layer_release(surface->pLayer);
+   vk_free2(&instance->alloc, pAllocator, surface);
 }
 
 static VkResult
